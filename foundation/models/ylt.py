@@ -27,21 +27,13 @@ class Ylt(_LossExportAccessor):
     """
 
     _noun = "YLT data"
+    _table = "ylt_losses"
 
-    def _read_frame(self, con: Any, format_method: str) -> Any:
-        self._require_table(con, "ylt_losses")
-
-        columns = con.execute(
-            "SELECT column_name FROM information_schema.columns "
-            "WHERE table_name = 'ylt_losses' ORDER BY ordinal_position"
-        ).fetchall()
-        select_clause = ", ".join(col[0] for col in columns if col[0] != "layer_id")
-
-        query = con.execute(
-            f"SELECT {select_clause} FROM ylt_losses WHERE layer_id = ?",
-            [self._layer.id],
-        )
-        return getattr(query, format_method)()
+    def _columns(self, con: Any) -> str:
+        self._require_table(con, self._table)
+        # Custom-field columns are named by the user, so one may be an SQL keyword
+        # such as Limit; * keeps DuckDB from parsing them.
+        return "* EXCLUDE (layer_id)"
 
     def describe(self) -> None:
         """Display a summary of this YLT accessor.

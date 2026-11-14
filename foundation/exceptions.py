@@ -12,6 +12,8 @@ from typing import TYPE_CHECKING
 
 import requests
 
+from ._api_key import API_KEY_ENV_VAR, API_KEY_HEADER, shown_api_key
+
 if TYPE_CHECKING:
     from .models.loss_set_result import LossGroupUploadResult
     from .models.rollup_run import RollupRun
@@ -35,10 +37,11 @@ class FoundationHTTPError(FoundationError, requests.HTTPError):
 
 
 class AuthenticationError(FoundationHTTPError):
-    """401 -- credentials were rejected, or the access token has expired.
+    """401 -- the API key was refused, so retrying will not help.
 
-    The SDK authenticates once and never refreshes, so a long-running session
-    reaches this eventually. Call ``client.authenticate(...)`` again.
+    It is invalid or has expired: create a new key in Admin UI at General > API
+    Keys and call ``client.authenticate(...)`` with it. A key is also refused
+    while its owner may not use API keys, which only an administrator can change.
     """
 
 
@@ -67,7 +70,12 @@ class RateLimitError(FoundationHTTPError):
 
 
 class ServerError(FoundationHTTPError):
-    """5xx -- the platform failed to handle an otherwise valid request."""
+    """5xx -- the platform failed to handle an otherwise valid request.
+
+    A 503 says nothing about the API key: the platform cannot currently decide
+    whether to accept it, for example while it cannot reach Microsoft. Keep the
+    key and try again later.
+    """
 
 
 _STATUS_MAP: dict[int, type[FoundationHTTPError]] = {
@@ -79,6 +87,55 @@ _STATUS_MAP: dict[int, type[FoundationHTTPError]] = {
     422: ValidationError,
     429: RateLimitError,
 }
+
+
+def _sent_api_key(response: requests.Response) -> str | None:
+    """The API key the failed request carried, if any."""
+    if response.request is None:
+        return None
+    return response.request.headers.get(API_KEY_HEADER)
+
+
+def _server_detail(response: requests.Response) -> str:
+    """The server's body for the message: key masked first, then truncated.
+
+    In that order because a key cut in two by the truncation would no longer
+    match, and half of it would reach the message.
+    """
+    body = response.text.strip()
+    key = _sent_api_key(response)
+    if key:
+        body = body.replace(key, shown_api_key(key))
+    if not body:
+        return ""
+    if len(body) > _MAX_DETAIL:
+        body = body[:_MAX_DETAIL] + "..."
+    return f": {body}"
+
+
+def _advice(response: requests.Response) -> str:
+    """What to do about a refused key or a platform that cannot decide."""
+    if response.status_code == 401:
+        key = _sent_api_key(response)
+        if not key:
+            return (
+                "\nNo API key was sent with this request. If this client has not "
+                "authenticated, call client.authenticate() first."
+            )
+        return (
+            f"\nThe API key {shown_api_key(key)} was refused, so retrying will not "
+            "help. If it is invalid or has expired, create a new key in Admin UI at "
+            "General > API Keys, and pass it to client.authenticate() or put it in "
+            f"{API_KEY_ENV_VAR}. If it should still work, ask your Foundation "
+            "administrator whether your account may use API keys."
+        )
+    if response.status_code == 503:
+        return (
+            "\nThis does not mean your API key is bad: Foundation cannot verify "
+            "access right now. Keep the key and try again later; if this continues, "
+            "contact your Foundation administrator."
+        )
+    return ""
 
 
 def raise_for_status(response: requests.Response) -> None:
@@ -96,19 +153,12 @@ def raise_for_status(response: requests.Response) -> None:
         status, ServerError if status >= 500 else FoundationHTTPError
     )
 
-    detail = ""
-    body = response.text.strip()
-    if body:
-        if len(body) > _MAX_DETAIL:
-            body = body[:_MAX_DETAIL] + "..."
-        detail = f": {body}"
-
     # Joined rather than interpolated: an absent reason would leave a double
     # space, and squeezing it afterwards would also re-indent the body this
     # function exists to surface.
     status_line = " ".join(filter(None, (str(status), response.reason)))
     raise error_type(
-        f"{status_line} for {response.url}{detail}",
+        f"{status_line} for {response.url}{_server_detail(response)}{_advice(response)}",
         response=response,
         request=response.request,
     )

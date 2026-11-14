@@ -343,6 +343,24 @@ class ReferenceDataCache:
         """
         return self._model_ids_by_view_id.get(model_view_id, [])
 
+    def get_model_view_selection(self, model_view_id: int) -> list[int]:
+        """The models a model view selects, as the Deal UI expands it.
+
+        Model 0 comes first when the view includes unknown models: the platform
+        keeps a loss row only when its model is in a run's list.
+
+        Args:
+            model_view_id: The model view ID to look up.
+
+        Returns:
+            A new list of model IDs, empty if the view is not found.
+        """
+        model_ids = list(self.get_model_ids_by_view_id(model_view_id))
+        model_view = self._by_id("model_views").get(model_view_id)
+        if model_view and model_view.get("includeUnknownModelFlag"):
+            model_ids.insert(0, 0)
+        return model_ids
+
     def _lookup(
         self,
         identifier: int | str | None,

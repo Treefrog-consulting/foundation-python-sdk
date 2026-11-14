@@ -80,10 +80,7 @@ class PortfolioReference:
     def model_view_models(self, view: "BaseModel") -> list[int]:
         """The models a view stands for, as the Portfolio UI expands it: model 0
         first when the view includes unknown models, then the view's models."""
-        models = list(self._client.get_model_ids_by_view_id(view.id))
-        if view._data.get("includeUnknownModelFlag"):
-            models.insert(0, 0)
-        return models
+        return self._client._cache().get_model_view_selection(view.id)
 
     def event_split_view(self, value: int | str) -> "BaseModel | None":
         return _find(self._client.event_split_views, value)

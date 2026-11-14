@@ -69,11 +69,20 @@ class ReferenceRuns(RecordFrames, list[ReferenceRun]):
         super().__init__(runs)
         # Index by ID for quick lookup
         self._by_id = {r.id: r for r in runs}
-        # Index by name (case-insensitive) for quick lookup
-        self._by_name = {r.name.lower(): r for r in runs}
+        # Index by name (case-insensitive). Fallback rows in a preference group
+        # share one name, so the most preferred row -- the first in sort order --
+        # keeps the name.
+        self._by_name: dict[str, ReferenceRun] = {}
+        for run in runs:
+            self._by_name.setdefault(run.name.lower(), run)
 
     def get_by_name(self, name: str) -> ReferenceRun | None:
         """Get a reference run by its name.
+
+        When several runs share the name, as the fallbacks in a preference
+        group do, this returns the most preferred: lowest preference group,
+        then lowest preference order. It does not check whether a deal has the
+        losses for it; program.get_reference_run_configurations() does.
 
         Args:
             name: The name to search for (case-insensitive).

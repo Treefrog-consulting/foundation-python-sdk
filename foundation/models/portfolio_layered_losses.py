@@ -159,8 +159,8 @@ class PortfolioLayeredLosses:
         download link until it expires.
         """
         try:
-            # A plain request, not the client's session: S3 rejects a presigned
-            # URL that also carries the Foundation Authorization header.
+            # A plain request, not the client's session: the API key must not
+            # reach S3, and a presigned URL carries its own authorization.
             with (
                 os.fdopen(handle, "wb") as file,
                 requests.get(

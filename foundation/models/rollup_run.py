@@ -160,8 +160,8 @@ class RollupRun:
         Raises:
             RollupError: If a job did not complete, the run failed or was
                 cancelled, or it did not finish within ``timeout``.
-            AuthenticationError: If the login expired; log in again and call
-                client.get_rollup_run(run.request_id).
+            AuthenticationError: If the API key expired; authenticate with a new
+                key and call client.get_rollup_run(run.request_id).
         """
         deadline = None if timeout is None else time.monotonic() + timeout
         seen: dict[int, tuple[str, str | None]] = {}

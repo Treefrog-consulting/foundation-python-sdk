@@ -9,17 +9,6 @@ _LAYERED_LOSSES_COLUMNS = (
     "loss, rip_amt, rip_pct, rip_brok_amt, rip_brok_pct"
 )
 
-_LAYERED_LOSSES_SELECT = (
-    f"SELECT {_LAYERED_LOSSES_COLUMNS}, lob FROM layered_losses WHERE layer_id = ?"
-)
-
-# A DuckDB exported by a pre-#3642 server has no lob column; selecting a typed
-# NULL keeps the frame shape identical, so old exports simply return lob=None.
-_LAYERED_LOSSES_SELECT_NO_LOB = (
-    f"SELECT {_LAYERED_LOSSES_COLUMNS}, CAST(NULL AS INTEGER) AS lob "
-    "FROM layered_losses WHERE layer_id = ?"
-)
-
 
 class LayeredLosses(_LossExportAccessor):
     """Accessor for layered loss data.
@@ -44,15 +33,13 @@ class LayeredLosses(_LossExportAccessor):
     """
 
     _noun = "losses"
+    _table = "layered_losses"
 
-    def _read_frame(self, con: Any, format_method: str) -> Any:
-        select = (
-            _LAYERED_LOSSES_SELECT
-            if self._has_lob_column(con)
-            else _LAYERED_LOSSES_SELECT_NO_LOB
-        )
-        query = con.execute(select, [self._layer.id])
-        return getattr(query, format_method)()
+    def _columns(self, con: Any) -> str:
+        # A DuckDB exported by a pre-#3642 server has no lob column; selecting a typed
+        # NULL keeps the frame shape identical, so old exports simply return lob=None.
+        lob = "lob" if self._has_lob_column(con) else "CAST(NULL AS INTEGER) AS lob"
+        return f"{_LAYERED_LOSSES_COLUMNS}, {lob}"
 
     @staticmethod
     def _has_lob_column(con: Any) -> bool:

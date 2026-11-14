@@ -1,6 +1,7 @@
 """Program model"""
 
 import copy
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, Optional
 
 from ..exceptions import ReadOnlyVersionError
@@ -13,7 +14,10 @@ from .program_categories import ProgramCategories
 from .program_external_refs import ProgramExternalRefs
 from .program_role import ProgramRole
 from .program_versions import ProgramVersions
+from .reference_run import ReferenceRun
+from .reference_run_configurations import ReferenceRunConfigurations
 from .run_configurations import RunConfigurations
+from .unavailable_reference_run import UnavailableReferenceRun
 
 if TYPE_CHECKING:
     from .client import Client
@@ -370,6 +374,146 @@ class Program(CustomDataMixin):
         """
         return self._run_configurations
 
+    def get_reference_run_configurations(
+        self,
+        *,
+        currency_code: str = "USD",
+        participant_id: int | None = None,
+        analysis_type: int = 1,
+        event_split_view_id: int | None = None,
+        apply_loss_splits_flag: bool | None = None,
+        claims_as_of_date: datetime | None = None,
+        claim_amount: str | None = None,
+        historical_flag: bool | None = None,
+        distribute_claims: bool | None = None,
+        event_list: list[int] | None = None,
+        claims_history_values: dict[str, Any] | None = None,
+    ) -> ReferenceRunConfigurations:
+        """
+        The reference runs this deal has losses for, as run configurations.
+
+        The platform picks them by the rules of the run-label wizard (the
+        magic wand) in the Deal UI, from the same code, and saves nothing to
+        the deal. In each preference group of the active reference runs it
+        picks the most preferred run that at least one loss set feeding a
+        layer of this deal fits: a loss set that is ready for analysis and
+        carries the run's vendor, variant, perspective and event set at
+        exactly its simulation years. A group where no run fits is listed in
+        the result's ``unavailable``.
+
+        Each configuration is made as ReferenceRun.to_run_configuration()
+        makes one: the run's vendor, variant, perspective, event set,
+        simulation years and name, and the models its model view selects.
+        Every other setting is the argument you pass or its default. Nothing
+        is taken from the deal's stored run configurations.
+
+        layer.get_reference_run_configurations() applies the same rules to
+        the loss sets feeding one layer, so a layer can pick a different run
+        under the same label.
+
+        Args:
+            currency_code: Currency of the losses, e.g. "EUR".
+            participant_id: Participant to run for; None for every participant.
+            analysis_type: 1 Stochastic, 2 Blended, 3 Claims only.
+            event_split_view_id: Optional event split view identifier.
+            apply_loss_splits_flag: Optional flag for whether to apply loss splits.
+            claims_as_of_date: Optional claims cut-off: claims after this date are
+                left out (Blended and Claims only analyses).
+            claim_amount: Optional claim amount setting.
+            historical_flag: Optional flag to include historical events.
+            distribute_claims: Optional flag to draw each claim's reserves with
+                secondary uncertainty (Blended/Claims-only analyses).
+            event_list: Optional list of specific events to include.
+            claims_history_values: Optional claims history configuration.
+
+        Returns:
+            ReferenceRunConfigurations, labelled with the reference runs' names.
+
+        Raises:
+            FoundationHTTPError: If the platform cannot pick the runs.
+
+        Example:
+            >>> configs = program.get_reference_run_configurations()
+            >>> config = configs.get_by_label("Cedant - REF")
+            >>> if config:
+            ...     losses = program.layers[0].layered_losses.as_polars(config)
+            >>> for run in configs.unavailable:
+            ...     print(run.name, run.reason)
+        """
+        return self._resolve_reference_runs(
+            None,
+            currency_code=currency_code,
+            participant_id=participant_id,
+            analysis_type=analysis_type,
+            event_split_view_id=event_split_view_id,
+            apply_loss_splits_flag=apply_loss_splits_flag,
+            claims_as_of_date=claims_as_of_date,
+            claim_amount=claim_amount,
+            historical_flag=historical_flag,
+            distribute_claims=distribute_claims,
+            event_list=event_list,
+            claims_history_values=claims_history_values,
+        )
+
+    def _version_save_date(self) -> str | None:
+        """When this program's version was saved, or None for the current deal.
+
+        The platform resolves a deal's loss groups, and the deals it sources
+        losses from, as they were at this instant.
+        """
+        client = self._foundation_client
+        if self._version_id is None or client is None:
+            return None
+        return client._resolve_version_save_date(self.id, self._version_id)
+
+    def _resolve_reference_runs(
+        self, layer_ids: list[int] | None, **settings: Any
+    ) -> ReferenceRunConfigurations:
+        """Ask the platform for the reference runs the loss sets feeding ``layer_ids`` fit.
+
+        Args:
+            layer_ids: The layers in scope, or None for every layer of the deal.
+            **settings: ReferenceRun.to_run_configuration()'s arguments other
+                than model_ids, for every configuration.
+        """
+        client = self._foundation_client
+        if client is None:
+            raise RuntimeError(
+                "Program must be associated with a client to resolve reference "
+                "runs. Use client.get_program() to retrieve the program."
+            )
+
+        selection = client._fetch(
+            "deal",
+            "/api/ReferenceRunSelection",
+            method="POST",
+            json={
+                "program": self.get_json(),
+                "asOfDate": self._version_save_date(),
+                "layerIds": layer_ids,
+            },
+        )
+
+        configurations = [
+            ReferenceRun.from_dict(
+                picked["referenceRun"], self._ref_cache
+            ).to_run_configuration(
+                model_ids=list(picked.get("modelIds") or []), **settings
+            )
+            for picked in selection.get("selected") or []
+        ]
+        unavailable = [
+            UnavailableReferenceRun(
+                reference_run_id=missed["referenceRun"]["id"],
+                name=missed["referenceRun"]["name"],
+                preference_group=missed["referenceRun"]["preferenceGroup"],
+                preference_order=missed["referenceRun"]["preferenceOrder"],
+                reason=missed["reason"],
+            )
+            for missed in selection.get("unavailable") or []
+        ]
+        return ReferenceRunConfigurations(configurations, unavailable)
+
     @property
     def external_refs(self) -> ProgramExternalRefs:
         """
@@ -478,6 +622,7 @@ class Program(CustomDataMixin):
             "set_custom_table(table_name, rows)",
             "get_document_field(name)",
             "set_document_field(name, value)",
+            "get_reference_run_configurations()",
             "get_previous()",
             "get_json()",
             "describe()",

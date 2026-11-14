@@ -42,10 +42,11 @@ class _LossExportAccessor:
 
     Subclasses set:
         _noun — label used in error messages (e.g. ``"YLT data"`` / ``"losses"``)
+        _table — the export table holding the accessor's rows
 
     Subclasses implement:
-        _read_frame(con, format_method) — run the layer-specific SELECT and
-        return the frame. ``format_method`` is ``"pl"`` or ``"df"``.
+        _columns(con) — the SELECT list for the frame, after any check the
+        export needs first.
     """
 
     #: The export is computed server-side before a byte is sent, so the
@@ -53,6 +54,7 @@ class _LossExportAccessor:
     EXPORT_TIMEOUT: float = 900.0
 
     _noun: str = "loss data"
+    _table: str
 
     def __init__(self, layer: "Layer"):
         self._layer = layer
@@ -134,7 +136,15 @@ class _LossExportAccessor:
 
     def _execute(self, run_config: "RunConfiguration", format_method: str) -> Any:
         with self._open(run_config) as con:
-            return self._read_frame(con, format_method)
+            sql = f"SELECT {self._columns(con)} FROM {self._table} WHERE layer_id = ?"
+            params = [self._layer.id]
+            if format_method == "pl" and not hasattr(con, "pl"):
+                # DuckDB 2.0 dropped .pl() from the connection that execute()
+                # returns; its sql() relation reads as cheaply. execute() stays the
+                # path everywhere else: on DuckDB 1.x a sql() relation with bound
+                # parameters is materialised before the frame copies it.
+                return con.sql(sql, params=params).pl()
+            return getattr(con.execute(sql, params), format_method)()
 
     def _require_table(self, con: Any, table_name: str) -> None:
         """Fail with a readable message when the export predates this table."""
@@ -148,7 +158,7 @@ class _LossExportAccessor:
                 f"not contain a {table_name} table."
             )
 
-    def _read_frame(self, con: Any, format_method: str) -> Any:
+    def _columns(self, con: Any) -> str:
         raise NotImplementedError
 
     def _get_or_create_duckdb(self, run_config: "RunConfiguration") -> Path:
@@ -196,8 +206,14 @@ class _LossExportAccessor:
         return f"{hash(run_config)}_{program_hash}"
 
     def _hash_program_json(self) -> str:
-        program_dict = self._layer._program.get_json()
-        program_json = json.dumps(program_dict, sort_keys=True)
+        program = self._layer._program
+        # The save date belongs in the hash: the current deal and a version
+        # saved without later edits have the same document but not the same
+        # loss sets.
+        program_json = json.dumps(
+            {"program": program.get_json(), "asOfDate": program._version_save_date()},
+            sort_keys=True,
+        )
         return hashlib.sha256(program_json.encode()).hexdigest()
 
     def _call_loss_export_api(
@@ -214,9 +230,13 @@ class _LossExportAccessor:
                 "Use client.get_program() to retrieve the program."
             )
 
+        # The run configuration's claims_as_of_date is the claims cut-off; the
+        # deal's own date is when its version was saved, or None for the current
+        # deal.
         payload = {
             "program": program.get_json(),
             "runConfiguration": run_config.to_dict(),
+            "asOfDate": program._version_save_date(),
         }
 
         try:

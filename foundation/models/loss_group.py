@@ -254,8 +254,8 @@ class LossGroup:
                 file_guid=file_guid,
             )
 
-        # Bypass the authenticated session for the S3 PUT — presigned URLs
-        # reject the Foundation Authorization header.
+        # Bypass the authenticated session for the S3 PUT — the API key must not
+        # reach S3, and a presigned URL carries its own authorization.
         try:
             put_resp = requests.put(
                 presigned_url,

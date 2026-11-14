@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from .layer_status import LayerStatus
     from .program import Program
     from .program_versions import ProgramVersions
+    from .reference_run_configurations import ReferenceRunConfigurations
     from .reinst_prem_base import ReinstPremBase
     from .unit_of_measure import UnitOfMeasure
 
@@ -461,6 +462,94 @@ class Layer(CustomDataMixin):
         """
         return self._premiums.get(premium_type)
 
+    def get_reference_run_configurations(
+        self,
+        *,
+        currency_code: str = "USD",
+        participant_id: int | None = None,
+        analysis_type: int = 1,
+        event_split_view_id: int | None = None,
+        apply_loss_splits_flag: bool | None = None,
+        claims_as_of_date: datetime | None = None,
+        claim_amount: str | None = None,
+        historical_flag: bool | None = None,
+        distribute_claims: bool | None = None,
+        event_list: list[int] | None = None,
+        claims_history_values: dict[str, Any] | None = None,
+    ) -> "ReferenceRunConfigurations":
+        """
+        The reference runs this layer has losses for, as run configurations.
+
+        The platform applies the rules of the Deal UI's run-label wizard (the
+        magic wand), from the same code, to the loss sets feeding this layer
+        only, where the Deal UI and program.get_reference_run_configurations()
+        look at every layer of the deal. A layer can therefore pick a less
+        preferred run than the deal under the same label, and its
+        configuration differs from the deal's run label of that name. The
+        Deal UI has no equivalent.
+
+        In each preference group of the active reference runs it picks the
+        most preferred run that at least one loss set feeding this layer
+        fits: a loss set that is ready for analysis and carries the run's
+        vendor, variant, perspective and event set at exactly its simulation
+        years. A group where no run fits is listed in the result's
+        ``unavailable``. Nothing is saved to the deal.
+
+        Each configuration is made as ReferenceRun.to_run_configuration()
+        makes one: the run's vendor, variant, perspective, event set,
+        simulation years and name, and the models its model view selects.
+        Every other setting is the argument you pass or its default. Nothing
+        is taken from the deal's stored run configurations.
+
+        Args:
+            currency_code: Currency of the losses, e.g. "EUR".
+            participant_id: Participant to run for; None for every participant.
+            analysis_type: 1 Stochastic, 2 Blended, 3 Claims only.
+            event_split_view_id: Optional event split view identifier.
+            apply_loss_splits_flag: Optional flag for whether to apply loss splits.
+            claims_as_of_date: Optional claims cut-off: claims after this date are
+                left out (Blended and Claims only analyses).
+            claim_amount: Optional claim amount setting.
+            historical_flag: Optional flag to include historical events.
+            distribute_claims: Optional flag to draw each claim's reserves with
+                secondary uncertainty (Blended/Claims-only analyses).
+            event_list: Optional list of specific events to include.
+            claims_history_values: Optional claims history configuration.
+
+        Returns:
+            ReferenceRunConfigurations, labelled with the reference runs' names.
+
+        Raises:
+            FoundationHTTPError: If the platform cannot pick the runs.
+
+        Example:
+            >>> for layer in program.layers:
+            ...     config = layer.get_reference_run_configurations().get_by_label(
+            ...         "Cedant - REF"
+            ...     )
+            ...     if config:
+            ...         losses = layer.layered_losses.as_polars(config)
+        """
+        if self._program is None:
+            raise RuntimeError(
+                "Layer must be associated with a program to resolve reference "
+                "runs. Retrieve the layer via client.get_layer() or program.layers."
+            )
+        return self._program._resolve_reference_runs(
+            [self.id],
+            currency_code=currency_code,
+            participant_id=participant_id,
+            analysis_type=analysis_type,
+            event_split_view_id=event_split_view_id,
+            apply_loss_splits_flag=apply_loss_splits_flag,
+            claims_as_of_date=claims_as_of_date,
+            claim_amount=claim_amount,
+            historical_flag=historical_flag,
+            distribute_claims=distribute_claims,
+            event_list=event_list,
+            claims_history_values=claims_history_values,
+        )
+
     def get_json(self) -> dict[str, Any]:
         """
         Get the layer data as JSON, applying any modifications.
@@ -767,6 +856,7 @@ class Layer(CustomDataMixin):
             "set_custom_table(table_name, rows)",
             "get_document_field(name)",
             "set_document_field(name, value)",
+            "get_reference_run_configurations()",
             "get_json()",
             "describe()",
         ]

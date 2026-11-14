@@ -23,7 +23,7 @@ class ReferenceRun:
         id: Unique identifier for the reference run.
         name: User-defined name for this run.
         description: Optional description of this run.
-        vendor_id: Vendor ID (e.g., 1 for AIR).
+        vendor_id: Vendor ID; client.vendors lists them.
         variant_id: Variant identifier.
         perspective_id: Perspective identifier.
         sim_years: Number of simulation years.
@@ -67,7 +67,7 @@ class ReferenceRun:
             id: Unique identifier for the reference run.
             name: User-defined name for this run.
             description: Optional description of this run.
-            vendor_id: Vendor ID (e.g., 1 for AIR).
+            vendor_id: Vendor ID; client.vendors lists them.
             variant_id: Variant identifier.
             perspective_id: Perspective identifier.
             sim_years: Number of simulation years.
@@ -129,7 +129,7 @@ class ReferenceRun:
         analysis_type: int = 1,
         event_split_view_id: int | None = None,
         apply_loss_splits_flag: bool | None = None,
-        as_of_date: datetime | None = None,
+        claims_as_of_date: datetime | None = None,
         claim_amount: str | None = None,
         historical_flag: bool | None = None,
         distribute_claims: bool | None = None,
@@ -142,7 +142,8 @@ class ReferenceRun:
         parameters, plus any additional parameters you provide.
 
         Model IDs are automatically resolved from the reference run's model_view_id
-        using cached reference data.
+        using cached reference data, including model 0 when the view includes
+        unknown models.
 
         Args:
             currency_code: Currency code (e.g., "USD"). Defaults to "USD".
@@ -152,7 +153,8 @@ class ReferenceRun:
             analysis_type: Analysis type (1=Stochastic, 2=Blended, 3=Claims only).
             event_split_view_id: Optional event split view identifier.
             apply_loss_splits_flag: Optional flag for whether to apply loss splits.
-            as_of_date: Optional as-of date for analysis.
+            claims_as_of_date: Optional claims cut-off: claims after this date are
+                left out (Blended and Claims only analyses).
             claim_amount: Optional claim amount setting.
             historical_flag: Optional flag to include historical events.
             distribute_claims: Optional flag to draw each claim's reserves with secondary uncertainty (Blended/Claims-only analyses).
@@ -171,10 +173,10 @@ class ReferenceRun:
         """
         from .run_configuration import RunConfiguration
 
-        # Resolve model IDs from model_view_id if not explicitly provided
+        # Resolve model IDs from model_view_id if not explicitly provided.
         resolved_model_ids = model_ids
         if resolved_model_ids is None and self._ref_cache is not None:
-            resolved_model_ids = self._ref_cache.get_model_ids_by_view_id(
+            resolved_model_ids = self._ref_cache.get_model_view_selection(
                 self.model_view_id
             )
         if resolved_model_ids is None:
@@ -192,13 +194,14 @@ class ReferenceRun:
             analysis_type=analysis_type,
             event_split_view_id=event_split_view_id,
             apply_loss_splits_flag=apply_loss_splits_flag,
-            as_of_date=as_of_date,
+            claims_as_of_date=claims_as_of_date,
             claim_amount=claim_amount,
             historical_flag=historical_flag,
             distribute_claims=distribute_claims,
             event_list=event_list,
             claims_history_values=claims_history_values,
             label=self.name,
+            reference_run_id=self.id,
         )
 
     def describe(self) -> None:

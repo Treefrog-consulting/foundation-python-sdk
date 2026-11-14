@@ -3,6 +3,7 @@
 A Python SDK for interacting with the Foundation Platform API.
 """
 
+from ._api_key import resolve_api_key
 from .enums import LossFileType, LossType
 from .exceptions import (
     AuthenticationError,
@@ -39,6 +40,7 @@ from .models import (
     ProgramVersion,
     ProgramVersions,
     ReferenceRun,
+    ReferenceRunConfigurations,
     ReferenceRuns,
     ReferenceTable,
     RollupRun,
@@ -48,10 +50,11 @@ from .models import (
     Scenario,
     Template,
     Templates,
+    UnavailableReferenceRun,
     Ylt,
 )
 
-__version__ = "0.15.1"
+__version__ = "0.17.0"
 __all__ = [
     "AuthenticationError",
     "ConflictError",
@@ -84,6 +87,7 @@ __all__ = [
     "RateLimitError",
     "ReadOnlyVersionError",
     "ReferenceRun",
+    "ReferenceRunConfigurations",
     "ReferenceRuns",
     "ReferenceTable",
     "RollupError",
@@ -95,6 +99,7 @@ __all__ = [
     "ServerError",
     "Template",
     "Templates",
+    "UnavailableReferenceRun",
     "ValidationError",
     "Ylt",
     "get_client",
@@ -103,22 +108,17 @@ __all__ = [
 
 def get_client(
     *,
-    email: str,
-    password: str,
-    api_client_id: str,
-    api_client_secret: str,
     base_url: str,
+    api_key: str | None = None,
     timeout: float | None = FoundationClient.DEFAULT_TIMEOUT,
 ) -> FoundationClient:
     """
     Create and authenticate a Foundation Platform client.
 
     Args:
-        email: User email for authentication
-        password: User password
-        api_client_id: API client ID
-        api_client_secret: API client secret
         base_url: Base URL for the API (e.g., "https://your-instance.foundationplatform.com")
+        api_key: API key, created in Admin UI at General > API Keys. Omit it to
+            read the FOUNDATION_API_KEY environment variable.
         timeout: Per-socket timeout in seconds for every request; None waits forever
 
     Returns:
@@ -127,15 +127,14 @@ def get_client(
     Example:
         >>> import foundation
         >>> client = foundation.get_client(
-        ...     email="user@example.com",
-        ...     password="password",
-        ...     api_client_id="client_id",
-        ...     api_client_secret="client_secret",
         ...     base_url="https://your-instance.foundationplatform.com"
         ... )
         >>> program = client.get_program(2455)
         >>> print(program.name)
     """
+    # Rebound, so this frame shows the masked form in a traceback printed with its
+    # locals, as authenticate() does for its own.
+    api_key = resolve_api_key(api_key)
     client = FoundationClient(base_url=base_url, timeout=timeout)
-    client.authenticate(email, password, api_client_id, api_client_secret)
+    client.authenticate(api_key)
     return client

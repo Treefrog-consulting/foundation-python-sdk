@@ -1,8 +1,11 @@
 """Run configuration for loss export."""
 
+import re
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
+
+from ..utils import parse_utc_timestamp
 
 
 def _freeze(value: Any) -> Any:
@@ -40,7 +43,7 @@ class RunConfiguration:
 
     Args:
         sim_years: Number of simulation years (required).
-        vendor_id: Vendor ID (e.g., 1 for AIR) (required).
+        vendor_id: Vendor ID; client.vendors lists them (required).
         currency_code: Currency code (e.g., "USD") (required).
         variant_id: Variant identifier (required).
         event_set_id: Event set identifier (required).
@@ -50,7 +53,10 @@ class RunConfiguration:
         analysis_type: Analysis type (required).
         event_split_view_id: Optional event split view identifier.
         apply_loss_splits_flag: Optional flag for whether to apply loss splits.
-        as_of_date: Optional as-of date for analysis.
+        claims_as_of_date: Optional claims cut-off for Blended and Claims only
+            analyses: claims after this date are left out, as the Deal UI's
+            "As of Date" does. It does not change the deal or its loss sets;
+            read a past version with client.get_program(id, version_id=...).
         claim_amount: Optional claim amount setting.
         historical_flag: Optional flag to include historical events.
         distribute_claims: Optional flag to draw each claim's reserves with secondary uncertainty (Blended/Claims-only analyses).
@@ -59,6 +65,8 @@ class RunConfiguration:
             platform reads the claims it distributes from the deal, not from
             here.
         label: Optional label for this configuration (e.g., "Default", "LabelB").
+        reference_run_id: ID of the reference run this configuration was made
+            from, or None. Not sent to the platform and not compared.
 
     Example:
         >>> config = RunConfiguration(
@@ -90,13 +98,14 @@ class RunConfiguration:
     analysis_type: int | None
     event_split_view_id: int | None = None
     apply_loss_splits_flag: bool | None = None
-    as_of_date: datetime | None = None
+    claims_as_of_date: datetime | None = None
     claim_amount: str | None = None
     historical_flag: bool | None = None
     distribute_claims: bool | None = None
     event_list: list[int] | None = None
     claims_history_values: dict[str, Any] | None = None
     label: str | None = None
+    reference_run_id: int | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "RunConfiguration":
@@ -113,6 +122,14 @@ class RunConfiguration:
             >>> config = RunConfiguration.from_dict(analysis_data)
             >>> losses = layer.layered_losses.as_polars(config)
         """
+        # A stored run label keeps its claim settings under "claim" names, and
+        # its event list as one "|"-separated string; fis/AnalysisResults used
+        # to save it ","-separated.
+        event_list = [
+            int(event)
+            for event in re.split(r"[|,]", data.get("claimEventList") or "")
+            if event.strip()
+        ]
         return cls(
             sim_years=data.get("simYears"),
             vendor_id=data.get("vendorId"),
@@ -125,7 +142,11 @@ class RunConfiguration:
             analysis_type=data.get("analysisType"),
             event_split_view_id=data.get("eventSplitViewId"),
             apply_loss_splits_flag=data.get("applyLossSplitsFlag"),
-            distribute_claims=data.get("distributeClaims"),
+            claims_as_of_date=parse_utc_timestamp(data.get("claimAsOfDate")),
+            claim_amount=data.get("claimAmountSource"),
+            historical_flag=data.get("claimHistoricalFlag"),
+            distribute_claims=data.get("claimDistributeFlag"),
+            event_list=event_list or None,
             label=data.get("label"),
         )
 
@@ -135,6 +156,11 @@ class RunConfiguration:
         Returns:
             Dictionary representation suitable for API request.
         """
+        # The platform cuts claims off at the end of a calendar day, so the day
+        # goes as written: converting an aware time to UTC could move it.
+        claims_day = self.claims_as_of_date
+        if isinstance(claims_day, datetime):
+            claims_day = claims_day.date()
         result = {
             "simYears": self.sim_years,
             "vendorId": self.vendor_id,
@@ -145,7 +171,7 @@ class RunConfiguration:
             "participantId": self.participant_id,
             "modelIds": self.model_ids,
             "analysisType": self.analysis_type,
-            "asOfDate": self.as_of_date.isoformat() if self.as_of_date else None,
+            "claimsAsOfDate": claims_day.isoformat() if claims_day else None,
             "claimAmount": self.claim_amount,
             "historicalFlag": self.historical_flag,
             "distributeClaims": self.distribute_claims,
@@ -205,8 +231,8 @@ class RunConfiguration:
             print(f"  {'event_split_view_id':<25} {self.event_split_view_id}")
         if self.apply_loss_splits_flag is not None:
             print(f"  {'apply_loss_splits_flag':<25} {self.apply_loss_splits_flag}")
-        if self.as_of_date is not None:
-            print(f"  {'as_of_date':<25} {self.as_of_date}")
+        if self.claims_as_of_date is not None:
+            print(f"  {'claims_as_of_date':<25} {self.claims_as_of_date}")
         if self.claim_amount is not None:
             print(f"  {'claim_amount':<25} {self.claim_amount}")
         if self.historical_flag is not None:
@@ -217,6 +243,8 @@ class RunConfiguration:
             print(f"  {'event_list':<25} {self.event_list}")
         if self.claims_history_values is not None:
             print(f"  {'claims_history_values':<25} {self.claims_history_values}")
+        if self.reference_run_id is not None:
+            print(f"  {'reference_run_id':<25} {self.reference_run_id}")
         print()
         print("METHODS:")
         print("  to_dict() -> dict")

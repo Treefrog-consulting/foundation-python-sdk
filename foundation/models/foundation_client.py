@@ -1,15 +1,22 @@
 """Foundation Platform API Client"""
 
 import copy
+import logging
 import warnings
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any, ClassVar, Optional
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import requests
 
+from .._api_key import (
+    API_KEY_HEADER,
+    ApiKeySession,
+    resolve_api_key,
+    shown_api_key,
+)
 from ..exceptions import raise_for_status
 from ..ref_data import ReferenceDataCache
 from ..sys_config import SysConfigCache
@@ -54,6 +61,27 @@ if TYPE_CHECKING:
     from .variant import Variant
     from .vendor import Vendor
 
+_logger = logging.getLogger(__name__)
+
+#: The hosts a plain http:// base URL may name: a server on this machine.
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _refuse_plain_http(base_url: str) -> None:
+    """Refuse an http:// base URL unless it names this machine.
+
+    A backslash is refused outright because the parsers disagree on it: urlsplit
+    reads ``http://a\\@localhost`` as host localhost, and requests sends it to a.
+    """
+    parts = urlsplit(base_url)
+    if parts.scheme == "http" and (
+        "\\" in base_url or parts.hostname not in _LOCAL_HOSTS
+    ):
+        raise ValueError(
+            "Refusing a plain http:// base URL: the API key would travel "
+            "unencrypted. Use https://, or localhost for a server on this machine."
+        )
+
 
 class FoundationClient:
     """Client for interacting with the Foundation Platform API."""
@@ -82,13 +110,15 @@ class FoundationClient:
             timeout: Per-socket timeout in seconds for every request this client
                 makes. None waits forever, which is what every version before
                 0.12 did.
+
+        Raises:
+            ValueError: If base_url is plain http:// and not localhost.
         """
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
-        self._token: str | None = None
         self._ref_cache: ReferenceDataCache | None = None
         self._layer_headers: dict[int, int] = {}  # layer_id -> program_id mapping
-        self._session = requests.Session()
+        self._session = ApiKeySession()
         self._module_custom_tables: dict[
             str, ModuleCustomTable
         ] = {}  # snake_name -> table
@@ -115,10 +145,20 @@ class FoundationClient:
 
     def __setattr__(self, name: str, value: Any) -> None:
         """Take an internal or configurable write; refuse the rest."""
+        if name == "base_url":
+            # Here and not only in __init__: base_url can be reassigned on a
+            # client that already holds a key.
+            _refuse_plain_http(value)
         if name in self._SETTABLE:
             object.__setattr__(self, name, value)
             return
         raise_read_only(self, name, value, "reference data and module tables")
+
+    def __repr__(self) -> str:
+        return (
+            f"{type(self).__name__}(base_url={self.base_url!r}, "
+            f"api_key={self._session.headers.get(API_KEY_HEADER)!r})"
+        )
 
     def _api_url(self, module: str, path: str) -> str:
         """Build an absolute URL for the given Foundation module and path."""
@@ -169,37 +209,38 @@ class FoundationClient:
         raise_for_status(response)
         return response
 
-    def authenticate(
-        self, email: str, password: str, api_client_id: str, api_client_secret: str
-    ) -> None:
+    def authenticate(self, api_key: str | None = None) -> None:
         """
-        Authenticate with the Foundation Platform API.
+        Authenticate with an API key and load the reference data.
+
+        The key goes in the X-API-Key header of every request from then on. If
+        a request fails here, the client keeps the key and the data it had.
 
         Args:
-            email: User email
-            password: User password
-            api_client_id: API client ID
-            api_client_secret: API client secret
+            api_key: The key, created in Admin UI at General > API Keys. Omit it
+                to read the FOUNDATION_API_KEY environment variable.
 
         Raises:
-            AuthenticationError: If the credentials are rejected.
+            ValueError: If neither gives a usable key. No request is sent.
+            AuthenticationError: If the platform refuses the key (401).
+            ServerError: If the platform cannot decide right now (503). This
+                says nothing about the key.
         """
-        data = self._fetch(
-            "identity",
-            "/api/account/login",
-            method="POST",
-            json={
-                "email": email,
-                "password": password,
-                "apiClientId": api_client_id,
-                "apiClientSecret": api_client_secret,
-            },
-        )
-        self._token = data["tokenResponse"]["accessToken"]
-        self._session.headers.update({"Authorization": f"Bearer {self._token}"})
-
-        # Load reference data after authentication
-        self._load_reference_data()
+        # Rebound, so this frame shows the masked form in a traceback printed
+        # with its locals (IPython's verbose mode, rich).
+        api_key = resolve_api_key(api_key)
+        headers = self._session.headers
+        previous = headers.get(API_KEY_HEADER)
+        headers[API_KEY_HEADER] = api_key
+        try:
+            self._load_reference_data()
+        except BaseException:
+            if previous is None:
+                del headers[API_KEY_HEADER]
+            else:
+                headers[API_KEY_HEADER] = previous
+            raise
+        _logger.info("Authenticated with API key %s", shown_api_key(api_key))
 
     def _load_reference_data(self) -> None:
         """Load and cache reference data from the API."""
@@ -1124,7 +1165,7 @@ class FoundationClient:
 
     def get_rollup_run(self, request_id: int) -> RollupRun:
         """
-        Follow a template run by its request ID, e.g. after logging in again.
+        Follow a template run by its request ID, e.g. from a new client.
 
         Args:
             request_id: The run's request_id
@@ -1154,8 +1195,12 @@ class FoundationClient:
 
     @property
     def is_authenticated(self) -> bool:
-        """Check if the client is authenticated."""
-        return self._token is not None
+        """Whether authenticate() has succeeded on this client.
+
+        It reports that the key was accepted then, not that it still is: it
+        stays True after the key expires.
+        """
+        return API_KEY_HEADER in self._session.headers
 
     # Reference Data Access Methods (v0.3.0)
 
@@ -1409,7 +1454,7 @@ class FoundationClient:
         Example:
             >>> client.describe()
         """
-        auth_status = "authenticated" if self._token else "not authenticated"
+        auth_status = "authenticated" if self.is_authenticated else "not authenticated"
         print("=" * 60)
         print("FOUNDATION CLIENT")
         print("=" * 60)

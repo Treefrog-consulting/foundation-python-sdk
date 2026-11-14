@@ -40,6 +40,7 @@ from .program_role import ProgramRole
 from .program_version import ProgramVersion
 from .program_versions import ProgramVersions
 from .reference_run import ReferenceRun
+from .reference_run_configurations import ReferenceRunConfigurations
 from .reference_runs import ReferenceRuns
 from .reference_table import ReferenceTable
 from .region import Region
@@ -53,6 +54,7 @@ from .run_configurations import RunConfigurations
 from .scenario import Scenario
 from .template import Template
 from .templates import Templates
+from .unavailable_reference_run import UnavailableReferenceRun
 from .unit_of_measure import UnitOfMeasure
 from .user import User
 from .variant import Variant
@@ -102,6 +104,7 @@ __all__ = [
     "ProgramVersion",
     "ProgramVersions",
     "ReferenceRun",
+    "ReferenceRunConfigurations",
     "ReferenceRuns",
     "ReferenceTable",
     "Region",
@@ -115,6 +118,7 @@ __all__ = [
     "Scenario",
     "Template",
     "Templates",
+    "UnavailableReferenceRun",
     "UnitOfMeasure",
     "User",
     "Variant",

@@ -8,10 +8,7 @@ if TYPE_CHECKING:
     from .run_configuration import RunConfiguration
 
 
-_METRIC_RESULTS_SELECT = (
-    "SELECT metric_id, metric_name, source_name, value "
-    "FROM metric_results WHERE layer_id = ?"
-)
+_METRIC_RESULTS_COLUMNS = "metric_id, metric_name, source_name, value"
 
 
 class MetricResults(_LossExportAccessor):
@@ -51,6 +48,7 @@ class MetricResults(_LossExportAccessor):
     """
 
     _noun = "metric results"
+    _table = "metric_results"
 
     def get_by_name(self, run_config: "RunConfiguration", name: str) -> str | None:
         """Get one metric's result by its Deal Module name.
@@ -124,10 +122,9 @@ class MetricResults(_LossExportAccessor):
             ).fetchone()
         return None if row is None else row[0]
 
-    def _read_frame(self, con: Any, format_method: str) -> Any:
-        self._require_table(con, "metric_results")
-        query = con.execute(_METRIC_RESULTS_SELECT, [self._layer.id])
-        return getattr(query, format_method)()
+    def _columns(self, con: Any) -> str:
+        self._require_table(con, self._table)
+        return _METRIC_RESULTS_COLUMNS
 
     def describe(self) -> None:
         """Display a summary of this MetricResults accessor.
