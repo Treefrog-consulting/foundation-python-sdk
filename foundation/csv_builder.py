@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import io
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Container, Iterable, Mapping, Sequence
 from typing import Any
 
 from .exceptions import LossSetValidationError
@@ -15,7 +15,7 @@ ColumnSpec = str | Sequence[str]
 
 
 def _normalize_spec(spec: ColumnSpec) -> list[str]:
-    """Accept either a single canonical name or a list of aliases for one slot.
+    """Accept either a single canonical name or a list of aliases for one column.
 
     A str is itself a Sequence[str], so the isinstance check is what stops
     ``list("SimYear")`` from silently becoming seven single-character aliases.
@@ -54,22 +54,67 @@ def _to_pandas(data: Any) -> Any:
     )
 
 
+def match_columns(
+    names: Iterable[str], columns: Iterable[Sequence[str]]
+) -> tuple[dict[str, str], list[str]]:
+    """Find each column among ``names``, ignoring case. A column is the list of
+    its aliases, the first being its canonical name.
+
+    Returns the name found for each column, by its canonical name and in the
+    order of ``columns``, and a line for each column that two of ``names`` match
+    and for each name that two columns match.
+    """
+    # Loss trims the header's names, so the SDK does too.
+    folded = [(n, str(n).strip().casefold()) for n in names]
+    found: dict[str, str] = {}
+    duplicates: list[str] = []
+    for aliases in columns:
+        alias_fold = {a.casefold() for a in aliases}
+        matches = [n for n, fold in folded if fold in alias_fold]
+        if len(matches) > 1:
+            duplicates.append(f"{aliases[0]} (matched: {matches})")
+        elif matches:
+            if claimed := [c for c, n in found.items() if n == matches[0]]:
+                duplicates.append(
+                    f"{matches[0]} (matches both {claimed[0]} and {aliases[0]})"
+                )
+            found[aliases[0]] = matches[0]
+    return found, duplicates
+
+
+def unmet_requirements(
+    required: Iterable[Sequence[str]], found: Container[str]
+) -> list[list[str]]:
+    """Return each group of names of which ``found`` has none."""
+    return [list(group) for group in required if not any(c in found for c in group)]
+
+
+def describe_requirement(names: Sequence[str]) -> str:
+    """Name a required column, or say ``one of A or B`` for a group of which
+    one is needed."""
+    return names[0] if len(names) == 1 else "one of " + " or ".join(names)
+
+
 def build_csv(
     data: Any,
-    canonical_columns: Iterable[ColumnSpec],
+    columns: Iterable[ColumnSpec],
+    required: Iterable[Sequence[str]],
     column_map: Mapping[str, str] | None = None,
 ) -> bytes:
     """Validate required columns, reorder / rename, and emit CSV bytes.
 
     - Accepts pandas or polars DataFrame.
-    - Each entry in ``canonical_columns`` is either a canonical name (str) or a
-      list of acceptable aliases for one slot. The first alias is used as the
-      output header.
+    - Each entry in ``columns`` is either a canonical name (str) or a list of
+      acceptable aliases for one column. The first alias is used as the output
+      header. A column the DataFrame lacks is left out of the CSV.
+    - Each entry in ``required`` lists canonical names of which the DataFrame
+      needs at least one.
     - Column match is case-insensitive. Emitted header uses the canonical casing.
-    - Duplicate columns under case-fold raise — there's no unambiguous source.
+    - Duplicate columns under case-fold raise — there's no unambiguous source —
+      and so does a DataFrame column that two columns' aliases match.
     - Optional column_map renames source columns before matching.
     """
-    slots: list[list[str]] = [_normalize_spec(spec) for spec in canonical_columns]
+    column_aliases = [_normalize_spec(spec) for spec in columns]
     frame = _to_pandas(data)
 
     if column_map:
@@ -80,32 +125,35 @@ def build_csv(
             )
         frame = frame.rename(columns=dict(column_map))
 
-    source_by_canonical: dict[str, str] = {}
-    duplicates: list[str] = []
-    missing: list[list[str]] = []
-    for aliases in slots:
-        canonical = aliases[0]
-        alias_fold = {a.casefold() for a in aliases}
-        matches = [c for c in frame.columns if c.casefold() in alias_fold]
-        if len(matches) == 0:
-            missing.append(aliases)
-        elif len(matches) > 1:
-            duplicates.append(f"{canonical} (matched: {matches})")
-        else:
-            source_by_canonical[canonical] = matches[0]
+    source_by_canonical, duplicates = match_columns(frame.columns, column_aliases)
 
-    if missing:
-        formatted = [m[0] if len(m) == 1 else f"{m[0]} (aliases: {m})" for m in missing]
+    if missing := unmet_requirements(required, source_by_canonical):
+        aliases_by_canonical = {aliases[0]: aliases for aliases in column_aliases}
+        formatted = [
+            describe_requirement(
+                [_describe_column(aliases_by_canonical[c]) for c in group]
+            )
+            for group in missing
+        ]
         raise LossSetValidationError(f"missing required columns: {formatted}")
     if duplicates:
         raise LossSetValidationError(
             f"duplicate columns (ambiguous case-insensitive match): {duplicates}"
         )
 
-    canonical_names = [aliases[0] for aliases in slots]
-    subset = frame[[source_by_canonical[c] for c in canonical_names]].copy()
-    subset.columns = canonical_names
-
     buf = io.StringIO()
-    subset.to_csv(buf, index=False, lineterminator="\n")
+    frame.to_csv(
+        buf,
+        columns=list(source_by_canonical.values()),
+        header=list(source_by_canonical),
+        index=False,
+        lineterminator="\n",
+    )
     return buf.getvalue().encode("utf-8")
+
+
+def _describe_column(aliases: Sequence[str]) -> str:
+    """A column's canonical name, with its aliases when it has more than one."""
+    return (
+        aliases[0] if len(aliases) == 1 else f"{aliases[0]} (aliases: {list(aliases)})"
+    )

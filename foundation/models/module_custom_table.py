@@ -7,7 +7,12 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from ..utils import require
-from .custom_table import _frame_to_rows, _rows_to_pandas, _rows_to_polars
+from .custom_table import (
+    _frame_to_rows,
+    _rows_to_pandas,
+    _rows_to_polars,
+    refuse_shared_column_names,
+)
 
 if TYPE_CHECKING:
     import pandas as pd  # pragma: no cover - for type checking only
@@ -75,9 +80,14 @@ class ModuleCustomTable:
         return self.row_count > 0
 
     def _ensure_loaded(self) -> None:
-        """Load table data from API if not already loaded."""
+        """Load table data from API if not already loaded.
+
+        Raises:
+            AmbiguousNameError: If two of the table's columns share a name
+        """
         if self._loaded:
             return
+        refuse_shared_column_names(self._ref_cache, self._table_id, self._original_name)
 
         raw_rows = self._client._fetch(
             "deal",

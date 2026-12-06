@@ -186,6 +186,20 @@ class ReadOnlyVersionError(FoundationError, RuntimeError):
     program document the SDK uploads."""
 
 
+class AmbiguousNameError(FoundationError, LookupError):
+    """A name that more than one thing on a deal or a layer has.
+
+    Raised when two definitions -- custom fields, custom tables, premium or
+    limit/attachment types, categories or external reference types -- give one
+    object the same attribute name, and code reads or writes that name: by dot
+    notation, or through an accessor whose argument matches more than one of
+    them. The message names each one and the call that reaches it by itself.
+
+    It is deliberately not an AttributeError: hasattr() and getattr() with a
+    default would swallow that and answer as if the name did not exist.
+    """
+
+
 class LossGroupAttachError(FoundationError, RuntimeError):
     """Raised from LossGroup.upload() when all per-set uploads completed but
     the final POST /api/Programs/{id}/AttachLossGroup call failed. The

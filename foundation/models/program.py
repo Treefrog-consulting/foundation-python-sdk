@@ -4,7 +4,7 @@ import copy
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Optional
 
-from ..exceptions import ReadOnlyVersionError
+from ..exceptions import AmbiguousNameError, ReadOnlyVersionError
 from ..ref_data import ReferenceDataCache
 from ._init_helpers import CustomDataMixin, _DocField
 from .collections import NamedCollection
@@ -14,7 +14,7 @@ from .program_categories import ProgramCategories
 from .program_external_refs import ProgramExternalRefs
 from .program_role import ProgramRole
 from .program_versions import ProgramVersions
-from .reference_run import ReferenceRun
+from .reference_run import ReferenceRun, _SplitViewDefault
 from .reference_run_configurations import ReferenceRunConfigurations
 from .run_configurations import RunConfigurations
 from .unavailable_reference_run import UnavailableReferenceRun
@@ -380,7 +380,9 @@ class Program(CustomDataMixin):
         currency_code: str = "USD",
         participant_id: int | None = None,
         analysis_type: int = 1,
-        event_split_view_id: int | None = None,
+        event_split_view_id: int
+        | _SplitViewDefault
+        | None = _SplitViewDefault.USE_REFERENCE,
         apply_loss_splits_flag: bool | None = None,
         claims_as_of_date: datetime | None = None,
         claim_amount: str | None = None,
@@ -415,7 +417,7 @@ class Program(CustomDataMixin):
             currency_code: Currency of the losses, e.g. "EUR".
             participant_id: Participant to run for; None for every participant.
             analysis_type: 1 Stochastic, 2 Blended, 3 Claims only.
-            event_split_view_id: Optional event split view identifier.
+            event_split_view_id: Omit to use the reference setting; pass None to clear it.
             apply_loss_splits_flag: Optional flag for whether to apply loss splits.
             claims_as_of_date: Optional claims cut-off: claims after this date are
                 left out (Blended and Claims only analyses).
@@ -569,14 +571,11 @@ class Program(CustomDataMixin):
         """
         result = copy.deepcopy(self._original_data)
 
+        self._apply_custom_field_edits(result)
+
         # Apply modifications to program level
         for key, value in list(self._modifications.items()):
-            # Check if this is a custom field
-            if key in self._custom_field_values or self._is_custom_field_name(key):
-                # Update the custom field in programCustomFields array
-                self._update_custom_field_in_json(result, key, value)
-            else:
-                self._apply_scalar_modification(result, key, value)
+            self._apply_scalar_modification(result, key, value)
 
         self._apply_dirty_tables(result)
 
@@ -677,6 +676,9 @@ class Program(CustomDataMixin):
             try:
                 value = getattr(obj, attr)
             except AttributeError:
+                continue
+            except AmbiguousNameError:
+                print(f"  {attr:<35} {'(ambiguous)':<35}")
                 continue
             if callable(value):
                 continue

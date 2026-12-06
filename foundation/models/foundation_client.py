@@ -17,11 +17,13 @@ from .._api_key import (
     resolve_api_key,
     shown_api_key,
 )
+from ..enums import LossType
 from ..exceptions import raise_for_status
 from ..ref_data import ReferenceDataCache
-from ..sys_config import SysConfigCache
+from ..sys_config import SysConfigCache, columns_path
 from ..utils import camel_to_snake, ref_values
 from ._init_helpers import raise_if_private, raise_read_only
+from ._name_owners import NameOwner, call, raise_if_ambiguous
 from ._reference_tables import REFERENCE_TABLES
 from .module_custom_table import ModuleCustomTable
 from .portfolio import Portfolio
@@ -122,6 +124,7 @@ class FoundationClient:
         self._module_custom_tables: dict[
             str, ModuleCustomTable
         ] = {}  # snake_name -> table
+        self._module_table_owners: dict[str, list[NameOwner]] = {}
         self._reference_runs: ReferenceRuns | None = None
         self._sys_config: SysConfigCache | None = None
         # Keyed by (program_id, version_id): stored analyses are recorded per
@@ -244,8 +247,8 @@ class FoundationClient:
 
     def _load_reference_data(self) -> None:
         """Load and cache reference data from the API."""
-        # All nine calls are mutually independent — fetch in parallel to save
-        # ~8x RTT on authenticate(). Accessible-objects is a follow-on of
+        # These calls are independent, so they run in parallel, saving a round
+        # trip each on authenticate(). Accessible-objects is a follow-on of
         # deal_ref (needs its lookupObjectIds) and stays sequential below.
         endpoints = {
             "deal_ref": ("deal", "/api/ref"),
@@ -254,7 +257,10 @@ class FoundationClient:
             "layer_headers": ("deal", "/api/layers/headers"),
             "reference_runs": ("deal", "/api/referenceRuns"),
             "loss_ref": ("loss", "/api/ref"),
-            "sys_configs": ("loss", "/api/SysConfigs"),
+            **{
+                f"{loss_type}_columns": ("loss", columns_path(loss_type))
+                for loss_type in LossType
+            },
             "roles": ("identity", "/api/Roles"),
             "users": ("identity", "/api/Users"),
         }
@@ -283,12 +289,17 @@ class FoundationClient:
             "Loss-set upload string-based lookups will not work",
             default=None,
         )
-        sys_configs_data = result_or_warn(
-            "sys_configs",
-            "Failed to load Loss SysConfig. "
-            "Loss-set upload will not function until SysConfig is reachable",
-            default=[],
-        )
+        loss_file_columns_data = []
+        for loss_type in LossType:
+            answer = result_or_warn(
+                f"{loss_type}_columns",
+                f"Failed to load the {loss_type.upper()} columns from "
+                f"{columns_path(loss_type)}. add_{loss_type}() will not function "
+                "until they are reachable",
+                default=None,
+            )
+            if answer is not None:
+                loss_file_columns_data.append(answer)
         # A deal's roles still resolve without these -- ProgramRole falls back
         # to the raw GUIDs -- so a failure here degrades rather than aborts.
         roles_data = result_or_warn(
@@ -324,6 +335,10 @@ class FoundationClient:
 
         # Initialize module-level custom tables (dataLevelId=1)
         self._module_custom_tables = {}
+        #: snake_case name -> every module table that has it. Tables are held
+        #: by that name, so two that share one are not built, and reaching
+        #: either raises rather than answering with one of them.
+        self._module_table_owners = self._ref_cache.table_owners((1,))
         for table_id, table_def in self._ref_cache._custom_tables.items():
             if table_def.get("dataLevelId") == 1:  # Module level
                 original_name = table_def.get("name")
@@ -337,6 +352,8 @@ class FoundationClient:
                 columns = self._ref_cache.get_custom_table_columns(table_id)
                 column_names = [col["name"] for col in columns]
                 snake_name = camel_to_snake(original_name)
+                if len(self._module_table_owners.get(snake_name, [])) > 1:
+                    continue
 
                 table = ModuleCustomTable(
                     client=self,
@@ -362,7 +379,7 @@ class FoundationClient:
                     )
 
         self._reference_runs = ReferenceRuns(reference_runs_data, self._ref_cache)
-        self._sys_config = SysConfigCache(sys_configs_data)
+        self._sys_config = SysConfigCache(loss_file_columns_data)
         # Built from the reference data just replaced.
         self._portfolio_ref = None
 
@@ -450,11 +467,11 @@ class FoundationClient:
 
     @property
     def sys_config(self) -> SysConfigCache:
-        """Get the Loss module SysConfig alias cache.
+        """Get the columns the Loss module reads from a loss file.
 
         Returns:
-            SysConfigCache with the twelve YELTColAlias* / ELTColAliasList*
-            entries that define canonical loss-set upload column names.
+            SysConfigCache with the columns Loss reads from a YELT and an ELT,
+            from /api/LossFileColumns/YELT and /api/LossFileColumns/ELT.
 
         Raises:
             RuntimeError: If client is not authenticated.
@@ -1405,6 +1422,7 @@ class FoundationClient:
         Raises:
             ValueError: If table not found
             RuntimeError: If client not authenticated
+            AmbiguousNameError: If two module tables have that snake_case name
 
         Example:
             >>> table = client.get_custom_table("Historical Events")
@@ -1420,6 +1438,11 @@ class FoundationClient:
 
         # Try to find by snake_case name first
         snake_name = camel_to_snake(table_name)
+        raise_if_ambiguous(
+            "client",
+            call("get_custom_table", table_name),
+            self._module_table_owners.get(snake_name, []),
+        )
         if snake_name in self._module_custom_tables:
             return self._module_custom_tables[snake_name]
 
@@ -1518,8 +1541,10 @@ class FoundationClient:
 
         Raises:
             AttributeError: If attribute not found
+            AmbiguousNameError: If two module tables have the name
         """
         raise_if_private(self, name)
+        raise_if_ambiguous("client", name, self._module_table_owners.get(name, []))
 
         # Check module-level custom tables
         if name in self._module_custom_tables:

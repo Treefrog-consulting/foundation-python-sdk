@@ -179,6 +179,7 @@ class LossGroup:
                         name=self._queued[i].name,
                         status="error",
                         status_message=f"upload crashed: {exc!r}",
+                        _client=None,
                     )
 
         aggregate = LossGroupUploadResult(
@@ -227,6 +228,7 @@ class LossGroup:
                 loss_set_id=loss_set_id,
                 file_guid=file_guid,
                 status_message=msg,
+                _client=None,
             )
 
         body = [self._build_loss_set_body(queued, loss_set_group_id)]
@@ -305,6 +307,7 @@ class LossGroup:
                     status_message=str(
                         last_info.get("statusMessage") or "poll timeout"
                     ),
+                    _client=None,
                 )
             if poll_interval > 0:
                 time.sleep(poll_interval)
@@ -316,6 +319,7 @@ class LossGroup:
             file_guid=file_guid,
             row_count=int(last_info.get("rowCount") or 0),
             status_message=str(last_info.get("statusMessage") or ""),
+            _client=self._client,
         )
 
     @staticmethod
@@ -369,14 +373,13 @@ class LossGroup:
             )
 
         sys_config = self._client.sys_config
-        if not sys_config.is_loaded_for(loss_type):
-            raise RuntimeError(
-                f"SysConfig for {loss_type.upper()} not loaded; missing keys: "
-                f"{sys_config.missing_keys(loss_type)}"
-            )
-
-        canonical = sys_config.columns_for(loss_type)
-        csv_bytes = build_csv(data, canonical, column_map=column_map)
+        # required_for() raises when the instance lacks a required column's setting.
+        csv_bytes = build_csv(
+            data,
+            sys_config.columns_for(loss_type),
+            sys_config.required_for(loss_type),
+            column_map=column_map,
+        )
 
         resolved = _QueuedLossSet(
             name=name,

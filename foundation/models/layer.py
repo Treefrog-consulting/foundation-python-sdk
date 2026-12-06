@@ -7,11 +7,13 @@ from typing import TYPE_CHECKING, Any, Optional
 from ..exceptions import ReadOnlyVersionError
 from ..ref_data import ReferenceDataCache
 from ..utils import camel_to_snake, parse_datetime_string
-from ._init_helpers import CustomDataMixin, _DocField, raise_if_private
+from ._init_helpers import _NOT_FOUND, CustomDataMixin, _DocField
+from ._name_owners import call, raise_if_ambiguous
 from .collections import NamedCollection
 from .layer_participant import LayerParticipant
 from .layered_losses import LayeredLosses
 from .metric_results import MetricResults
+from .reference_run import _SplitViewDefault
 from .reinstatement import Reinstatement
 from .ylt import Ylt
 
@@ -34,6 +36,38 @@ _LIMIT_ATTACH_FIELDS = {
     "_attachment": "attachment",
     "_limit": "limit",
 }
+
+#: Per kind of type: the client reference table that lists the types, and the
+#: endings a type's names on a layer have.
+_TYPE_NAMES = {
+    "premium type": ("layer_premium_types", "_premium"),
+    "limit/attachment type": (
+        "layer_limit_attach_types",
+        "one of " + ", ".join(sorted(_LIMIT_ATTACH_FIELDS)),
+    ),
+}
+
+#: Per kind of type: the ending of each name a type gives a layer -> the Layer
+#: method that reads it. Its set_ twin writes it.
+_TYPE_ACCESSORS = {
+    "premium type": {"_premium": "get_premium"},
+    "limit/attachment type": {
+        suffix: "get_attachment" if suffix.startswith("_attachment") else "get_limit"
+        for suffix in _LIMIT_ATTACH_FIELDS
+    },
+}
+
+#: The endings of the names set_attachment() writes, and of those set_limit() does.
+_ATTACHMENT_SUFFIXES = tuple(
+    s
+    for s, method in _TYPE_ACCESSORS["limit/attachment type"].items()
+    if method == "get_attachment"
+)
+_LIMIT_SUFFIXES = tuple(
+    s
+    for s, method in _TYPE_ACCESSORS["limit/attachment type"].items()
+    if method == "get_limit"
+)
 
 #: A layerLimitAttach row the payload did not carry, before the edited field
 #: and the type are filled in. "id" is assigned by the API.
@@ -60,6 +94,7 @@ class Layer(CustomDataMixin):
     _owner_label = "layer"
     _materialize_empty_tables = False
     _parse_custom_field_datetimes = True
+    _layer_types = True
 
     def __init__(
         self,
@@ -135,7 +170,6 @@ class Layer(CustomDataMixin):
             # Store original row to preserve metadata
             self._custom_table_original_rows.setdefault(table_name, []).append(entry)
         raw_table_rows.setdefault(table_name, []).extend(normalized_rows)
-        self._custom_table_original_names[table_name] = table_def.name
 
     @property
     def layered_losses(self) -> LayeredLosses:
@@ -421,13 +455,23 @@ class Layer(CustomDataMixin):
             limit_type: Limit type name in snake_case (e.g., 'occurence_limit')
 
         Returns:
-            Limit value, or None if not found
+            Limit value, or None if the layer has no value for it
+
+        Raises:
+            AttributeError: If no limit/attachment type gives the name
+            AmbiguousNameError: If two limit/attachment types share the name
 
         Example:
             >>> layer.get_limit('occurence_limit')
             1000000.0
         """
-        return self._limits_attachments.get(limit_type)
+        return self._get_type_value(
+            limit_type,
+            "limit/attachment type",
+            "get_limit",
+            _LIMIT_SUFFIXES,
+            self._limits_attachments,
+        )
 
     def get_attachment(self, attachment_type: str) -> float | None:
         """
@@ -437,13 +481,23 @@ class Layer(CustomDataMixin):
             attachment_type: Attachment type name in snake_case (e.g., 'aggregate_attachment')
 
         Returns:
-            Attachment value, or None if not found
+            Attachment value, or None if the layer has no value for it
+
+        Raises:
+            AttributeError: If no limit/attachment type gives the name
+            AmbiguousNameError: If two limit/attachment types share the name
 
         Example:
             >>> layer.get_attachment('aggregate_attachment')
             500000.0
         """
-        return self._limits_attachments.get(attachment_type)
+        return self._get_type_value(
+            attachment_type,
+            "limit/attachment type",
+            "get_attachment",
+            _ATTACHMENT_SUFFIXES,
+            self._limits_attachments,
+        )
 
     # Premium methods
     def get_premium(self, premium_type: str) -> float | None:
@@ -454,13 +508,155 @@ class Layer(CustomDataMixin):
             premium_type: Premium type name in snake_case (e.g., 'gross_premium')
 
         Returns:
-            Premium value, or None if not found
+            Premium value, or None if the layer has no value for it
+
+        Raises:
+            AttributeError: If no premium type gives the name
+            AmbiguousNameError: If two premium types share the name
 
         Example:
             >>> layer.get_premium('gross_premium')
             50000.0
         """
-        return self._premiums.get(premium_type)
+        return self._get_type_value(
+            premium_type, "premium type", "get_premium", ("_premium",), self._premiums
+        )
+
+    def _get_type_value(
+        self,
+        name: str,
+        kind: str,
+        method: str,
+        suffixes: tuple[str, ...],
+        values: dict[str, Any],
+    ) -> Any:
+        """Read a limit, attachment or premium by the name a type gives it.
+
+        Raises:
+            AttributeError: If the name does not end as the getter's names do,
+                or no type of ``kind`` gives the name
+            AmbiguousNameError: If two types of ``kind`` give it
+        """
+        if not name.endswith(suffixes):
+            raise AttributeError(
+                f"{method}() takes a name ending in {' or '.join(suffixes)}, not '{name}'."
+            )
+        owners = self._owners_of(name, kind)
+        raise_if_ambiguous(self._owner_label, call(method, name), owners)
+        if not owners:
+            listing, suffixes = _TYPE_NAMES[kind]
+            raise AttributeError(
+                f"No {kind} gives a layer the name '{name}'. client.{listing} lists "
+                f"the {kind}s; a type's name on a layer is its snake_case name plus "
+                f"{suffixes}."
+            )
+        return values.get(name)
+
+    def set_limit(self, limit_type: str, value: Any) -> None:
+        """
+        Set a limit, or one of its flags, by name (snake_case).
+
+        The method form of ``layer.occurence_limit = ...``, and the way to write
+        a name something else on the layer has too.
+
+        Args:
+            limit_type: e.g. 'occurence_limit' or 'occurence_limit_unlimited'
+            value: Value to set
+
+        Raises:
+            AttributeError: If the name is not a limit's, or the layer carries
+                no such limit
+            AmbiguousNameError: If two limit/attachment types share the name
+        """
+        self._set_type_value(
+            limit_type,
+            value,
+            "set_limit",
+            _LIMIT_SUFFIXES,
+            "limit/attachment type",
+            self._limits_attachments,
+        )
+
+    def set_attachment(self, attachment_type: str, value: Any) -> None:
+        """
+        Set an attachment, or its franchise flag, by name (snake_case).
+
+        Args:
+            attachment_type: e.g. 'aggregate_attachment'
+            value: Value to set
+
+        Raises:
+            AttributeError: If the name is not an attachment's, or the layer
+                carries no such attachment
+            AmbiguousNameError: If two limit/attachment types share the name
+        """
+        self._set_type_value(
+            attachment_type,
+            value,
+            "set_attachment",
+            _ATTACHMENT_SUFFIXES,
+            "limit/attachment type",
+            self._limits_attachments,
+        )
+
+    def set_premium(self, premium_type: str, value: Any) -> None:
+        """
+        Set a premium by name (snake_case).
+
+        Args:
+            premium_type: e.g. 'gross_premium'
+            value: Value to set
+
+        Raises:
+            AttributeError: If the name is not a premium's, or the layer carries
+                no such premium
+            AmbiguousNameError: If two premium types share the name
+        """
+        self._set_type_value(
+            premium_type,
+            value,
+            "set_premium",
+            ("_premium",),
+            "premium type",
+            self._premiums,
+        )
+
+    def _set_type_value(
+        self,
+        name: str,
+        value: Any,
+        method: str,
+        suffixes: tuple[str, ...],
+        kind: str,
+        values: dict[str, Any],
+    ) -> None:
+        """Write a limit, attachment or premium the layer carries.
+
+        Args:
+            name: Its snake_case name
+            value: Value to set
+            method: The public setter called, for the messages
+            suffixes: The endings a name that setter writes has
+            kind: The owner kind the name is checked against
+            values: The layer's values of that kind
+        """
+        self._require_writable(f"set '{name}'")
+        if not name.endswith(suffixes):
+            raise AttributeError(
+                f"{method}() takes a name ending in {' or '.join(suffixes)}, not '{name}'."
+            )
+        self._refuse_ambiguous(name, kind, method, name, write=True)
+        if name not in values:
+            raise AttributeError(
+                f"'{type(self).__name__}' carries no {kind} value '{name}'. A "
+                "type the layer has no row for is not one the SDK will create."
+            )
+        self._write_type_value(values, name, value)
+
+    def _write_type_value(self, values: dict[str, Any], name: str, value: Any) -> None:
+        """Record an edit to a limit, attachment or premium for get_json()."""
+        values[name] = value
+        self._modifications[name] = value
 
     def get_reference_run_configurations(
         self,
@@ -468,7 +664,9 @@ class Layer(CustomDataMixin):
         currency_code: str = "USD",
         participant_id: int | None = None,
         analysis_type: int = 1,
-        event_split_view_id: int | None = None,
+        event_split_view_id: int
+        | _SplitViewDefault
+        | None = _SplitViewDefault.USE_REFERENCE,
         apply_loss_splits_flag: bool | None = None,
         claims_as_of_date: datetime | None = None,
         claim_amount: str | None = None,
@@ -505,7 +703,7 @@ class Layer(CustomDataMixin):
             currency_code: Currency of the losses, e.g. "EUR".
             participant_id: Participant to run for; None for every participant.
             analysis_type: 1 Stochastic, 2 Blended, 3 Claims only.
-            event_split_view_id: Optional event split view identifier.
+            event_split_view_id: Omit to use the reference setting; pass None to clear it.
             apply_loss_splits_flag: Optional flag for whether to apply loss splits.
             claims_as_of_date: Optional claims cut-off: claims after this date are
                 left out (Blended and Claims only analyses).
@@ -559,14 +757,12 @@ class Layer(CustomDataMixin):
         """
         result = copy.deepcopy(self._original_data)
 
+        self._apply_custom_field_edits(result)
+
         # Apply modifications
         for key, value in list(self._modifications.items()):
-            # Check if this is a custom field
-            if key in self._custom_field_values or self._is_custom_field_name(key):
-                # Update the custom field in layerCustomFields array
-                self._update_custom_field_in_json(result, key, value)
             # Check if this is a limit/attachment
-            elif key in self._limits_attachments:
+            if key in self._limits_attachments:
                 self._update_limit_attachment_in_json(result, key, value)
             # Check if this is a premium
             elif key in self._premiums:
@@ -689,38 +885,17 @@ class Layer(CustomDataMixin):
             )
             result["layerPremiums"] = premiums_list
 
-    def __getattr__(self, name: str) -> Any:
+    def _get_extra_attribute(self, name: str) -> Any:
+        """Answer a read of the layer's limits, attachments or premiums.
+
+        Called by CustomDataMixin.__getattr__ after the ambiguity check, so
+        ``layer.occurence_limit`` and ``layer.gross_premium`` work.
         """
-        Dynamic attribute access for limits, attachments, and premiums.
-
-        Custom fields and custom tables are answered by CustomDataMixin; the
-        layer's own dictionaries are consulted first.
-
-        This enables dot notation access like:
-        - layer.occurence_limit (instead of layer.get_limit('occurence_limit'))
-        - layer.gross_premium (instead of layer.get_premium('gross_premium'))
-        - layer.custom_field_name (instead of layer.get_custom_field('custom_field_name'))
-
-        Args:
-            name: Attribute name in snake_case
-
-        Returns:
-            Attribute value
-
-        Raises:
-            AttributeError: If attribute not found
-        """
-        raise_if_private(self, name)
-
-        # Check limits and attachments
         if name in self._limits_attachments:
             return self._limits_attachments[name]
-
-        # Check premiums
         if name in self._premiums:
             return self._premiums[name]
-
-        return super().__getattr__(name)
+        return _NOT_FOUND
 
     def _set_extra_attribute(self, name: str, value: Any) -> bool:
         """Route a write to the layer's limits, attachments or premiums.
@@ -728,19 +903,21 @@ class Layer(CustomDataMixin):
         Called by CustomDataMixin.__setattr__ after the property and
         custom-table checks and before the custom-field one.
         """
-        # Check if it's a limit/attachment (only if initialization is complete)
-        if name in self._limits_attachments:
-            self._limits_attachments[name] = value
-            self._modifications[name] = value
-            return True
-
-        # Check if it's a premium (only if initialization is complete)
-        if name in self._premiums:
-            self._premiums[name] = value
-            self._modifications[name] = value
-            return True
-
+        for values in (self._limits_attachments, self._premiums):
+            if name in values:
+                self._write_type_value(values, name, value)
+                return True
         return False
+
+    def _describe_type_value(self, attribute: str, value: Any) -> str:
+        """A premium or limit/attachment value as describe() prints it.
+
+        A name more than one definition has is not an attribute, and two types
+        that share one keep only one value under it, so its value is not shown.
+        """
+        if len(self._owners_of(attribute)) > 1:
+            return "(ambiguous)"
+        return str(value)[:33] if value is not None else "None"
 
     def describe(self) -> None:
         """
@@ -822,7 +999,7 @@ class Layer(CustomDataMixin):
             print(f"  {'Attribute':<35} {'Value':<35}")
             print(f"  {'-' * 35} {'-' * 35}")
             for key, value in sorted(self._limits_attachments.items()):
-                value_str = str(value)[:33] if value is not None else "None"
+                value_str = self._describe_type_value(key, value)
                 print(f"  {key:<35} {value_str:<35}")
 
         # Premiums
@@ -831,7 +1008,7 @@ class Layer(CustomDataMixin):
             print(f"  {'Attribute':<35} {'Value':<35}")
             print(f"  {'-' * 35} {'-' * 35}")
             for key, value in sorted(self._premiums.items()):
-                value_str = str(value)[:33] if value is not None else "None"
+                value_str = self._describe_type_value(key, value)
                 print(f"  {key:<35} {value_str:<35}")
 
         self._describe_custom_fields()
@@ -848,8 +1025,11 @@ class Layer(CustomDataMixin):
         print("\nAVAILABLE METHODS:")
         methods = [
             "get_limit(limit_type)",
+            "set_limit(limit_type, value)",
             "get_attachment(attachment_type)",
+            "set_attachment(attachment_type, value)",
             "get_premium(premium_type)",
+            "set_premium(premium_type, value)",
             "get_custom_field(field_name)",
             "set_custom_field(field_name, value)",
             "get_custom_table(table_name)",

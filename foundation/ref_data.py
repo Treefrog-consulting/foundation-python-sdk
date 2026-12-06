@@ -1,8 +1,10 @@
 """Reference Data Cache for Foundation Platform API"""
 
+from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
+from .models._name_owners import NameOwner
 from .models._reference_tables import (
     CLIENTS,
     COMMON,
@@ -40,7 +42,6 @@ from .models.variant import Variant
 from .models.vendor import Vendor
 from .utils import (
     camel_to_snake,
-    claim_unique_name,
     parse_datetime_string,
     ref_values,
 )
@@ -58,6 +59,60 @@ _DEFINITION_LEVELS = {
 #: both objects rather than dropped: over-reporting a field is recoverable,
 #: silently losing the value a deal stores for it is not.
 _KNOWN_DEFINITION_LEVELS = frozenset({1, 2, 3, 4, 5})
+
+
+def _named_owners(
+    rows: dict[Any, dict[str, Any]], kind: str, by_name: str, by_id: str | None = None
+) -> dict[str, list[NameOwner]]:
+    """Attribute name -> owners, for definitions a call reaches by their own name.
+
+    An owner's call is ``by_name(name)`` when no other definition has that
+    exact name, else ``by_id(id)``, else none.
+    """
+    ordered = sorted((row_id, row.get("name") or "") for row_id, row in rows.items())
+    names = Counter(name for _, name in ordered)
+    owners: dict[str, list[NameOwner]] = {}
+    for row_id, name in ordered:
+        if names[name] == 1:
+            owner = NameOwner(kind, name, row_id, by_name, name)
+        else:
+            owner = NameOwner(kind, name, row_id, by_id, row_id)
+        owners.setdefault(camel_to_snake(name), []).append(owner)
+    return owners
+
+
+def _snake_owners(
+    rows: dict[Any, dict[str, Any]],
+    kind: str,
+    accessors: dict[str, str],
+    argument_is_name: bool,
+) -> dict[str, list[NameOwner]]:
+    """Attribute name -> owners, for definitions a call reaches by snake_case name.
+
+    Each definition gives its snake_case name plus each suffix in
+    ``accessors``, which maps the suffix to the method that reads that
+    attribute. The method is given the definition's own name when
+    ``argument_is_name``, else the attribute. Two definitions that share a
+    snake_case name share every attribute, so no call can tell them apart and
+    their owners carry none.
+    """
+    ordered = sorted((row_id, row.get("name") or "") for row_id, row in rows.items())
+    snakes = Counter(camel_to_snake(name) for _, name in ordered)
+    owners: dict[str, list[NameOwner]] = {}
+    for row_id, name in ordered:
+        snake = camel_to_snake(name)
+        for suffix, method in accessors.items():
+            attribute = snake + suffix
+            owners.setdefault(attribute, []).append(
+                NameOwner(
+                    kind,
+                    name,
+                    row_id,
+                    method if snakes[snake] == 1 else None,
+                    name if argument_is_name else attribute,
+                )
+            )
+    return owners
 
 
 class ReferenceDataCache:
@@ -134,9 +189,7 @@ class ReferenceDataCache:
 
         # Reference tables are built on first access and kept for the session.
         self._ref_tables: dict[str, ReferenceTable] = {}
-        self._category_snake_names: dict[Any, str] | None = None
-        self._category_snake_claimed: set[str] = set()
-        self._custom_field_snake_maps: dict[int, dict[Any, str]] = {}
+        self._owner_maps: dict[tuple, dict[str, list[NameOwner]]] = {}
         self._custom_field_definitions: dict[int, dict[Any, dict[str, Any]]] = {}
         self._custom_table_columns_by_table: dict[Any, list[dict[str, Any]]] | None = (
             None
@@ -554,26 +607,69 @@ class ReferenceDataCache:
         """
         return self._active_in_display_order("categories")
 
-    def category_snake_name(self, category: Category) -> str:
-        """The attribute name a category is reachable under.
+    def category_owners(self) -> dict[str, list[NameOwner]]:
+        """Attribute name -> every category ``program.categories`` gives it.
 
-        Keyed by category ID, not by display name: two categories can carry the
-        same name, and two different names can snake_case alike ("Loss Trigger"
-        and "loss-trigger"). Either way the second gets a numeric suffix, the way
-        custom fields resolve theirs -- keying by name would instead merge two
-        categories' values into one attribute.
-
-        Every active category is registered on first use and held for the
-        session; a category a deal assigns after the platform retired it is
-        registered on demand, and keeps the name it was given.
+        Over every category the reference data holds, retired ones included, so
+        a name means the same on every deal. Two categories can carry the same
+        name, and two different names can snake_case alike ("Loss Trigger" and
+        "loss-trigger"); such a name has two owners and is refused.
         """
-        if self._category_snake_names is None:
-            self._category_snake_names = {}
-            self._category_snake_claimed = set()
-            for active in self.active_categories():
-                self._register_category_name(active)
-        known = self._category_snake_names.get(category.id)
-        return known if known is not None else self._register_category_name(category)
+        return self._owner_map(
+            ("categories",),
+            lambda: _named_owners(self._by_id("categories"), "category", "get_values"),
+        )
+
+    def external_ref_type_owners(self) -> dict[str, list[NameOwner]]:
+        """Attribute name -> every external reference type ``program.external_refs`` gives it.
+
+        Over every type the reference data holds, so a name means the same on
+        every deal.
+        """
+        return self._owner_map(
+            ("external_ref_types",),
+            lambda: _named_owners(
+                self._by_id("external_ref_types"),
+                "external reference type",
+                "get_by_type",
+                "get_by_type_id",
+            ),
+        )
+
+    def table_owners(
+        self, data_level_ids: tuple[int, ...]
+    ) -> dict[str, list[NameOwner]]:
+        """Attribute name -> every custom table at these data levels that has it.
+
+        Tables are held by snake_case name, so two that share one cannot be told
+        apart even by their own names, and their owners carry no call.
+        """
+        return self._owner_map(
+            ("tables", data_level_ids),
+            lambda: _snake_owners(
+                {
+                    table_id: table_def
+                    for table_id, table_def in self._custom_tables.items()
+                    if table_def.get("dataLevelId") in data_level_ids
+                },
+                "custom table",
+                {"": "get_custom_table"},
+                argument_is_name=True,
+            ),
+        )
+
+    def _owner_map(
+        self, key: tuple, build: Callable[[], dict[str, list[NameOwner]]]
+    ) -> dict[str, list[NameOwner]]:
+        """An owner map, built on first use and held for the session.
+
+        The definitions do not change under the cache, and every deal and layer
+        reads the same map.
+        """
+        known = self._owner_maps.get(key)
+        if known is None:
+            known = self._owner_maps[key] = build()
+        return known
 
     def custom_field_definitions(self, level: int) -> dict[Any, dict[str, Any]]:
         """The custom-field definitions a Program (1) or Layer (2) carries.
@@ -600,45 +696,64 @@ class ReferenceDataCache:
             self._custom_field_definitions[level] = known
         return known
 
-    def custom_field_snake_map(self, level: int) -> dict[Any, str]:
-        """Custom-field id -> snake_case name, for one level.
+    def attribute_owners(
+        self, level: int, table_data_level_ids: tuple[int, ...], layer_types: bool
+    ) -> dict[str, list[NameOwner]]:
+        """Attribute name -> every definition that gives a deal or a layer that name.
 
-        Keyed by id, not by name: merging the levels above lets two definitions
-        share a name, which the platform allows because its uniqueness index is
-        on the name and level together. Keying by name would hand both fields
-        one attribute and lose a value, the way categories would without
-        :meth:`category_snake_name`.
+        Over every custom field and custom table the object's level declares
+        and, for a layer, every premium and limit/attachment type, so a name
+        means the same on every deal whatever values it carries. A name with
+        more than one owner is refused. Held for the session.
 
-        Resolved over every definition the level carries rather than the subset
-        a deal happens to hold, so a collision lands on the same name for every
-        deal and the name a value is stored under is the one
-        ``custom_fields_info`` advertises. Held for the session: the
-        definitions do not change under it, and a deal's every layer would
-        otherwise rebuild the same map.
+        Args:
+            level: Custom-field level of the object: 1 for a deal, 2 for a layer
+            table_data_level_ids: dataLevelId values of the object's custom tables
+            layer_types: Whether premium and limit/attachment types count, as
+                they do on a layer
         """
-        known = self._custom_field_snake_maps.get(level)
-        if known is None:
-            claimed: set[str] = set()
-            # Sorted by id so the suffix a collision gets does not depend on
-            # the order the server happened to return the definitions in.
-            known = {
-                field_id: claim_unique_name(
-                    camel_to_snake(field_def.get("name") or ""), claimed
-                )
-                for field_id, field_def in sorted(
-                    self.custom_field_definitions(level).items()
-                )
-            }
-            self._custom_field_snake_maps[level] = known
-        return known
 
-    def _register_category_name(self, category: Category) -> str:
-        """Claim a unique attribute name for a category and remember it."""
-        resolved = claim_unique_name(
-            camel_to_snake(category.name or ""), self._category_snake_claimed
+        def build() -> dict[str, list[NameOwner]]:
+            # Two fields with the identical name are told apart by ID.
+            owners = _named_owners(
+                self.custom_field_definitions(level),
+                "custom field",
+                "get_custom_field",
+                "get_custom_field",
+            )
+            more = [self.table_owners(table_data_level_ids)]
+            if layer_types:
+                more.append(self._layer_type_owners())
+            for other in more:
+                for attribute, others in other.items():
+                    owners.setdefault(attribute, []).extend(others)
+            return owners
+
+        return self._owner_map(
+            ("attributes", level, table_data_level_ids, layer_types), build
         )
-        self._category_snake_names[category.id] = resolved
-        return resolved
+
+    def _layer_type_owners(self) -> dict[str, list[NameOwner]]:
+        """Attribute name -> every premium and limit/attachment type that gives a layer it."""
+
+        def build() -> dict[str, list[NameOwner]]:
+            # layer.py imports this module, so its accessor map is read here.
+            from .models.layer import _TYPE_ACCESSORS
+
+            rows = {
+                "premium type": self._layer_premium_types,
+                "limit/attachment type": self._layer_limit_attach_types,
+            }
+            owners: dict[str, list[NameOwner]] = {}
+            for kind, accessors in _TYPE_ACCESSORS.items():
+                typed = _snake_owners(
+                    rows[kind], kind, accessors, argument_is_name=False
+                )
+                for attribute, others in typed.items():
+                    owners.setdefault(attribute, []).extend(others)
+            return owners
+
+        return self._owner_map(("layer types",), build)
 
     def _active_in_display_order(
         self, table: str, predicate: Callable[[Any], Any] | None = None
@@ -663,6 +778,11 @@ class ReferenceDataCache:
         return self._lookup(
             identifier, self._by_id("external_ref_types"), ExternalRefType
         )
+
+    def has_external_ref_type_id(self, type_id: Any) -> bool:
+        """Whether an external reference type has this ID. Unlike
+        :meth:`get_external_ref_type`, a name is not taken for one."""
+        return type_id in self._by_id("external_ref_types")
 
     def get_custom_table_columns(self, table_id: int) -> list[dict[str, Any]]:
         """Get column definitions for a custom table.

@@ -25,7 +25,12 @@ from ..utils import (
     snake_to_camel,
     to_wire_datetime,
 )
+from ._name_owners import NameOwner, call, owners_named, raise_if_ambiguous
 from .custom_table import CustomTable
+
+#: What a subclass's :meth:`CustomDataMixin._get_extra_attribute` returns for a
+#: name it does not answer; None is a value an attribute can hold.
+_NOT_FOUND = object()
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -130,10 +135,17 @@ class CustomDataMixin:
     #: Also a legacy divergence: Program was never given the parse. Changing
     #: it would alter what get_custom_field returns, so it waits for a major.
     _parse_custom_field_datetimes: ClassVar[bool]
+    #: Whether premium and limit/attachment types name attributes on this
+    #: object, as they do on a layer.
+    _layer_types: ClassVar[bool] = False
 
     def _custom_data_names(self) -> set[str]:
         """The dot-accessible names that exist only for this deal."""
-        return set(self._custom_field_values) | set(self._custom_tables)
+        return {
+            info["snake_case_name"]
+            for info in self._custom_fields_info
+            if info["id"] in self._custom_field_values
+        } | set(self._custom_tables)
 
     # --- describe -----------------------------------------------------
 
@@ -144,9 +156,18 @@ class CustomDataMixin:
         print("\nCUSTOM FIELDS:")
         print(f"  {'Field Name':<35} {'Value':<35}")
         print(f"  {'-' * 35} {'-' * 35}")
-        for key, value in sorted(self._custom_field_values.items()):
+        rows = []
+        for info in self._custom_fields_info:
+            if info["id"] not in self._custom_field_values:
+                continue
+            snake = info["snake_case_name"]
+            # A name more than one thing has is not an attribute; show the field
+            # by the name get_custom_field() takes instead.
+            label = snake if len(self._owners_of(snake)) < 2 else f'"{info["name"]}"'
+            rows.append((label, self._custom_field_values[info["id"]]))
+        for label, value in sorted(rows, key=lambda row: row[0]):
             value_str = str(value)[:33] if value is not None else "None"
-            print(f"  {key:<35} {value_str:<35}")
+            print(f"  {label:<35} {value_str:<35}")
         print(
             f"\n  Available Custom Field Names: "
             f"{', '.join(self.custom_fields_names) or '(none)'}"
@@ -178,10 +199,17 @@ class CustomDataMixin:
         :meth:`_init_custom_metadata` needs. The two halves are separate calls
         because each class builds state of its own in between.
         """
-        self._custom_field_values = self._resolve_custom_field_values(data, ref_cache)
+        self._name_owners: dict[str, list[NameOwner]] = ref_cache.attribute_owners(
+            self._custom_field_level,
+            self._custom_table_data_level_ids,
+            self._layer_types,
+        )
+        #: Field ID -> its value, with any edit made through the SDK applied.
+        self._custom_field_values = self._resolve_custom_field_values(data)
+        #: Field ID -> the value set through the SDK, which get_json() writes.
+        self._custom_field_edits: dict[Any, Any] = {}
 
         raw_table_rows: dict[str, list[dict[str, Any]]] = {}
-        self._custom_table_original_names: dict[str, str] = {}
         self._custom_table_original_rows: dict[str, list[dict[str, Any]]] = {}
         for entry in data.get("customTables", []):
             self._read_custom_table_entry(entry, ref_cache, raw_table_rows)
@@ -189,19 +217,20 @@ class CustomDataMixin:
         self._custom_table_dirty: set[str] = set()
         return raw_table_rows
 
-    def _resolve_custom_field_values(
-        self, data: dict[str, Any], ref_cache: ReferenceDataCache
-    ) -> dict[str, Any]:
-        """Resolve this level's custom-field array into snake_case name -> value."""
-        snake_by_id = ref_cache.custom_field_snake_map(self._custom_field_level)
+    def _resolve_custom_field_values(self, data: dict[str, Any]) -> dict[Any, Any]:
+        """Resolve this level's custom-field array into field ID -> value.
 
-        values: dict[str, Any] = {}
+        Keyed by ID, not by name: two fields may share a name, and keying by it
+        would keep one value and lose the other.
+        """
+        definitions = self._ref_cache.custom_field_definitions(self._custom_field_level)
+        values: dict[Any, Any] = {}
         for cf in data.get(self._custom_fields_key, []):
             # A row naming a definition this level does not carry belongs to
             # another level and has no attribute here.
-            field_name = snake_by_id.get(cf.get("customFieldId"))
-            if field_name is not None:
-                values[field_name] = cf.get("value")
+            field_id = cf.get("customFieldId")
+            if field_id in definitions:
+                values[field_id] = cf.get("value")
 
         return values
 
@@ -224,7 +253,6 @@ class CustomDataMixin:
         raw_table_rows.setdefault(table_name, []).append(
             ref_cache.build_custom_table_row(entry, table_id)
         )
-        self._custom_table_original_names[table_name] = table_def.name
         # Keep the original row: it carries id, sortOrder and the rest of the
         # metadata a later save has to hand back.
         self._custom_table_original_rows.setdefault(table_name, []).append(entry)
@@ -236,25 +264,17 @@ class CustomDataMixin:
     ) -> None:
         """Build the info lists for every custom field and table at this level."""
         level = self._custom_field_level
-        # The same map the values were keyed by, so a collision resolves one
-        # way whether or not this object carries a value for the field.
-        snake_by_id = ref_cache.custom_field_snake_map(level)
 
         self._custom_fields_info: list[dict[str, Any]] = [
             {
                 "id": field_id,
                 "name": field_def.get("name") or "",
-                "snake_case_name": snake_by_id[field_id],
+                "snake_case_name": camel_to_snake(field_def.get("name") or ""),
                 "value_type": field_def.get("valueType"),
             }
             for field_id, field_def in ref_cache.custom_field_definitions(level).items()
         ]
         self._custom_fields_info.sort(key=lambda x: x["name"])
-        # __setattr__ tests every public write against this, so keep it a set
-        # rather than rescanning a list that grows with tenant configuration.
-        self._custom_field_snake_names = frozenset(
-            info["snake_case_name"] for info in self._custom_fields_info
-        )
 
         self._custom_tables_info: list[dict[str, Any]] = []
         for table_id, table_def in ref_cache._custom_tables.items():
@@ -264,7 +284,12 @@ class CustomDataMixin:
             column_names = [col["name"] for col in columns]
             snake_name = camel_to_snake(table_def["name"])
 
-            if self._materialize_empty_tables or snake_name in raw_table_rows:
+            # Tables are held by snake_case name, so two that share one would
+            # mix their rows; neither is built, and reaching either raises.
+            shared = len(self._owners_of(snake_name, "custom table")) > 1
+            if not shared and (
+                self._materialize_empty_tables or snake_name in raw_table_rows
+            ):
                 self._custom_tables[snake_name] = CustomTable(
                     owner=self,
                     ref_cache=ref_cache,
@@ -273,9 +298,6 @@ class CustomDataMixin:
                     original_name=table_def["name"],
                     column_names=column_names,
                     initial_rows=raw_table_rows.get(snake_name, []),
-                )
-                self._custom_table_original_names.setdefault(
-                    snake_name, table_def["name"]
                 )
 
             # The info list carries every declared table, rows or not.
@@ -466,62 +488,148 @@ class CustomDataMixin:
             return self._modifications[name] or []
         return self._data.get(camel_name) or []
 
-    def get_custom_field(self, field_name: str) -> Any:
+    def get_custom_field(self, field_name: str | int) -> Any:
         """
-        Get a custom field value by name (original name as defined in Foundation).
+        Get a custom field value by name or ID.
 
         Args:
-            field_name: Custom field name as it appears in Foundation
+            field_name: The field's name as it appears in Foundation, its
+                snake_case name, or its ID (``custom_fields_info`` lists all
+                three). The ID is how to reach one of two fields that share a
+                name.
 
         Returns:
-            Custom field value, or None if not found
+            Custom field value, or None if this deal or layer has no value for
+            the field
+
+        Raises:
+            AttributeError: If no custom field at this level has the name or ID
+            AmbiguousNameError: If the name belongs to more than one field
 
         Example:
             >>> owner.get_custom_field('Portfolio Tag')  # a Program or a Layer
             'NewValue'
         """
-        # _custom_fields_info carries this level's definitions, so it answers
-        # both directions the collision-aware name mapping used to.
-        snake_name = next(
-            (
-                info["snake_case_name"]
-                for info in self._custom_fields_info
-                if info["name"] == field_name
-            ),
-            None,
-        )
-        if snake_name:
-            value = self._custom_field_values.get(snake_name)
-            if self._parse_custom_field_datetimes:
-                return parse_datetime_string(value)
-            return value
+        field_id = self._custom_field_id(field_name, "get_custom_field")
+        if field_id is None:
+            raise self._unknown_custom("field", field_name)
+        value = self._custom_field_values.get(field_id)
+        if self._parse_custom_field_datetimes:
+            return parse_datetime_string(value)
+        return value
 
-        # Not found
-        return None
-
-    def set_custom_field(self, field_name: str, value: Any) -> None:
+    def set_custom_field(self, field_name: str | int, value: Any) -> None:
         """
-        Set a custom field value by name (snake_case).
+        Set a custom field value by name or ID.
 
         Args:
-            field_name: Custom field name in snake_case (e.g., 'portfolio_tag')
+            field_name: The field's name as it appears in Foundation, its
+                snake_case name (e.g., 'portfolio_tag'), or its ID
             value: Value to set
+
+        Raises:
+            AttributeError: If no custom field at this level has that name or ID
+            AmbiguousNameError: If the name belongs to more than one field
 
         Example:
             >>> owner.set_custom_field('portfolio_tag', 'NewValue')
         """
         self._require_writable(f"set custom field '{field_name}'")
+        field_id = self._custom_field_id(field_name, "set_custom_field", write=True)
+        if field_id is None:
+            raise self._unknown_custom("field", field_name)
+        self._set_custom_field_value(field_id, value)
+
+    def _unknown_custom(self, kind: str, name: str | int) -> AttributeError:
+        """The error for a name or ID no custom field or table at this level has.
+
+        Args:
+            kind: "field" or "table"
+            name: What the caller passed
+        """
+        return AttributeError(
+            f"'{type(self).__name__}' has no custom {kind} '{name}'. Use "
+            f"{self._owner_label}.custom_{kind}s_info to list the custom {kind}s "
+            "it accepts."
+        )
+
+    def _set_custom_field_value(self, field_id: Any, value: Any) -> None:
+        """Record an edit: reads see it, and get_json() writes it."""
         parsed_value = parse_datetime_string(value)
-        self._modifications[field_name] = parsed_value
+        self._custom_field_values[field_id] = parsed_value
+        self._custom_field_edits[field_id] = parsed_value
+
+    def _custom_field_id(
+        self, field: str | int, method: str, write: bool = False
+    ) -> Any | None:
+        """The ID of the custom field ``field`` names, or None if it names none.
+
+        An ID is taken as it is; a name is matched first as Foundation shows it,
+        then in snake_case.
+
+        Raises:
+            AmbiguousNameError: If the name belongs to more than one field
+        """
+        if isinstance(field, int) and not isinstance(field, bool):
+            definitions = self._ref_cache.custom_field_definitions(
+                self._custom_field_level
+            )
+            return field if field in definitions else None
+        fields = owners_named(self._name_owners, field, "custom field")
+        raise_if_ambiguous(
+            self._owner_label, call(method, field, value=write), fields, write
+        )
+        return fields[0].id if fields else None
+
+    def _sole_owner(self, name: str) -> NameOwner | None:
+        """The one definition that gives this object ``name``, once ambiguity is refused."""
+        owners = self._name_owners.get(name)
+        return owners[0] if owners else None
+
+    def _owners_of(self, name: str, kind: str | None = None) -> list[NameOwner]:
+        """Every definition that gives this object ``name``, or those of one kind."""
+        owners = self._name_owners.get(name, [])
+        return owners if kind is None else [o for o in owners if o.kind == kind]
+
+    def _refuse_ambiguous(
+        self,
+        name: str,
+        kind: str | None = None,
+        method: str | None = None,
+        argument: Any = None,
+        write: bool = False,
+    ) -> None:
+        """Refuse a name more than one definition gives this object.
+
+        Args:
+            name: The attribute name
+            kind: Count only definitions of this kind, for an accessor that
+                reads one kind ("custom table", "premium type", ...)
+            method: The accessor the name was passed to, if not dot notation,
+                and ``argument`` what it was passed; only for the message
+            write: Whether the code was writing, so the message offers the
+                calls that write
+
+        Raises:
+            AmbiguousNameError: If more than one definition has the name
+        """
+        owners = self._owners_of(name, kind)
+        if len(owners) < 2:
+            return
+        raise_if_ambiguous(
+            self._owner_label,
+            name if method is None else call(method, argument, value=write),
+            owners,
+            write,
+        )
 
     def get_custom_table(self, table_name: str) -> CustomTable:
         """
         Get a custom table wrapper by name (original name or snake_case).
 
-        The lookup chain, in order: an already-materialized table, then the info
-        list (which handles an on-the-fly rename), then the reference-cache
-        definition at this object's data level. Falls through to an empty
-        placeholder so a caller can always dot-access a declared table.
+        A materialized table if there is one; otherwise a table defined at this
+        level that the deal carries no rows for, built empty from
+        ``custom_tables_info``.
 
         Args:
             table_name: Custom table name as it appears in Foundation
@@ -530,12 +638,21 @@ class CustomDataMixin:
         Returns:
             CustomTable instance for the requested table.
 
+        Raises:
+            AttributeError: If no custom table at this level has the name
+            AmbiguousNameError: If two custom tables at this level have the
+                same snake_case name; neither can be reached until one is
+                renamed in Foundation.
+
         Example:
             >>> claims_history = program.get_custom_table('Claims History')
             >>> df = claims_history.as_pandas()
             >>> df.head()
         """
         snake_name = camel_to_snake(table_name)
+        self._refuse_ambiguous(
+            snake_name, "custom table", "get_custom_table", table_name
+        )
         # `is not None`, not truthiness: CustomTable.__bool__ is row_count > 0, so a
         # materialized table that happens to be empty is falsy and must not be
         # mistaken for absent — rebuilding it would discard the live instance (and
@@ -544,60 +661,25 @@ class CustomDataMixin:
         if table is not None:
             return table
 
-        for info in self._custom_tables_info:
-            if info["name"] == table_name or info["snake_case_name"] == snake_name:
-                existing = self._custom_tables.get(info["snake_case_name"])
-                if existing is not None:
-                    return existing
-                # Layers list every definition here but only materialize the ones
-                # the payload carried rows for, so a known-but-empty table lands
-                # in this branch and has to be built below under the names the
-                # info entry records.
-                table_name = info["name"]
-                snake_name = info["snake_case_name"]
-                break
+        info = next(
+            (i for i in self._custom_tables_info if i["snake_case_name"] == snake_name),
+            None,
+        )
+        if info is None:
+            raise self._unknown_custom("table", table_name)
 
-        target_id = None
-        column_names: list[str] = []
-        resolved_name = table_name
-        for table_id, table_def in self._ref_cache._custom_tables.items():
-            if table_def.get("dataLevelId") not in self._custom_table_data_level_ids:
-                continue
-            current_snake = camel_to_snake(table_def["name"])
-            if table_def["name"] == table_name or current_snake == snake_name:
-                target_id = table_id
-                resolved_name = table_def["name"]
-                snake_name = current_snake
-                columns = self._ref_cache.get_custom_table_columns(table_id)
-                column_names = [col["name"] for col in columns]
-                break
-
+        # Layers list every definition but only materialize the ones the payload
+        # carried rows for, so a known-but-empty table is built here.
         new_table = CustomTable(
             owner=self,
             ref_cache=self._ref_cache,
-            table_id=target_id,
+            table_id=info["id"],
             snake_name=snake_name,
-            original_name=resolved_name,
-            column_names=column_names,
+            original_name=info["name"],
+            column_names=info["columns"],
             initial_rows=[],
         )
         self._custom_tables[snake_name] = new_table
-        self._custom_table_original_names.setdefault(snake_name, resolved_name)
-
-        if not any(
-            info["snake_case_name"] == snake_name for info in self._custom_tables_info
-        ):
-            self._custom_tables_info.append(
-                {
-                    "id": target_id,
-                    "name": resolved_name,
-                    "snake_case_name": snake_name,
-                    "column_count": len(column_names),
-                    "columns": column_names,
-                }
-            )
-            self._custom_tables_info.sort(key=lambda x: x["name"])
-
         return new_table
 
     def _mark_custom_table_modified(self, table_name: str) -> None:
@@ -614,37 +696,26 @@ class CustomDataMixin:
             table_name: Custom table name (e.g., 'Claims History' or 'claims_history')
             rows: DataFrame or list of table rows (dicts with column names as keys)
 
+        Raises:
+            AttributeError: If no custom table at this level has the name
+            AmbiguousNameError: If two custom tables at this level have the
+                same snake_case name
+
         Example:
             >>> owner.set_custom_table('Claims History', [
             ...     {'Valuation Date': '2024-01-15', 'Breakout': 'Property'}
             ... ])
         """
         self._require_writable(f"set custom table '{table_name}'")
-        snake_name = camel_to_snake(table_name)
-        if snake_name in self._modifications:
-            del self._modifications[snake_name]
+        self._refuse_ambiguous(
+            camel_to_snake(table_name),
+            "custom table",
+            "set_custom_table",
+            table_name,
+            write=True,
+        )
         table = self.get_custom_table(table_name)
         table.set_data(rows)
-
-    # --- name tests -------------------------------------------------------
-
-    def _is_custom_field_name(self, name: str) -> bool:
-        """Check if a name matches any custom field defined at this level.
-
-        _custom_field_values holds only the fields this object carries a value
-        for, so it cannot be the whole test: a field that exists but has never
-        been set must still be writable, and __setattr__ rejects names that
-        match nothing. _custom_field_snake_names is every declared name.
-        """
-        return (
-            name in self._custom_field_values or name in self._custom_field_snake_names
-        )
-
-    def _is_custom_table_name(self, name: str) -> bool:
-        """Check if a name matches any custom table."""
-        if name in self._custom_tables:
-            return True
-        return any(info["snake_case_name"] == name for info in self._custom_tables_info)
 
     # --- document round-trip ----------------------------------------------
 
@@ -684,32 +755,18 @@ class CustomDataMixin:
             rows = table.to_records()
             self._update_custom_table_in_json(result, table_name, rows)
 
-    def _update_custom_field_in_json(
-        self, result: dict[str, Any], field_name: str, value: Any
-    ) -> None:
-        """Update a custom field value in this level's custom-field array."""
-        field_id = next(
-            (
-                info["id"]
-                for info in self._custom_fields_info
-                if info["snake_case_name"] == field_name
-            ),
-            None,
-        )
-        if field_id is None:
-            return
-
-        # Update or add the custom field in the array
+    def _apply_custom_field_edits(self, result: dict[str, Any]) -> None:
+        """Fold every custom-field value set through the SDK into this level's
+        custom-field array in ``result``, adding a row for a field it lacks."""
         custom_fields = result.get(self._custom_fields_key, [])
-        found = False
-        for cf in custom_fields:
-            if cf.get("customFieldId") == field_id:
-                cf["value"] = value
-                found = True
-                break
-
-        if not found:
-            # Add new custom field entry
+        for field_id, value in self._custom_field_edits.items():
+            row = next(
+                (cf for cf in custom_fields if cf.get("customFieldId") == field_id),
+                None,
+            )
+            if row is not None:
+                row["value"] = value
+                continue
             custom_fields.append(
                 {
                     "id": None,  # Will be assigned by API
@@ -839,11 +896,16 @@ class CustomDataMixin:
 
     def __getattr__(self, name: str) -> Any:
         """
-        Dynamic attribute access for custom fields and custom tables.
+        Dynamic attribute access for custom fields and custom tables, and on a
+        layer for limits, attachments and premiums.
 
         This enables dot notation access like:
         - program.portfolio_tag (instead of program.get_custom_field('portfolio_tag'))
         - program.buffer_table_1 (instead of program.get_custom_table('buffer_table_1'))
+        - layer.gross_premium (instead of layer.get_premium('gross_premium'))
+
+        A name more than one of those has is refused rather than answered by
+        any one of them.
 
         Args:
             name: Attribute name in snake_case
@@ -853,23 +915,43 @@ class CustomDataMixin:
 
         Raises:
             AttributeError: If attribute not found
+            AmbiguousNameError: If more than one definition has the name
         """
         raise_if_private(self, name)
+        self._refuse_ambiguous(name)
 
-        # Check custom fields (check modifications first)
-        if name in self._modifications:
-            return self._modifications[name]
+        extra = self._get_extra_attribute(name)
+        if extra is not _NOT_FOUND:
+            return extra
 
-        if name in self._custom_field_values:
-            return self._custom_field_values[name]
+        # Once ambiguity is refused a name has at most one owner.
+        owner = self._sole_owner(name)
+        if (
+            owner is not None
+            and owner.kind == "custom field"
+            and owner.id in self._custom_field_values
+        ):
+            return self._custom_field_values[owner.id]
 
         # Check custom tables
         if name in self._custom_tables:
             return self._custom_tables[name]
 
+        # A raw document field edited through set_document_field
+        if name in self._modifications:
+            return self._modifications[name]
+
         raise AttributeError(
             f"'{self.__class__.__name__}' object has no attribute '{name}'"
         )
+
+    def _get_extra_attribute(self, name: str) -> Any:
+        """Hook for a subclass's own dynamic names: the value, or _NOT_FOUND.
+
+        Runs after the ambiguity check and before custom fields and tables.
+        Layer uses it for limits, attachments and premiums.
+        """
+        return _NOT_FOUND
 
     def _set_extra_attribute(self, name: str, value: Any) -> bool:
         """Hook for a subclass's own dynamic names; True if it took the write.
@@ -907,8 +989,20 @@ class CustomDataMixin:
             prop.fset(self, value)
             # Property setter already handles modifications
             return
+        if prop is not None:
+            # A method or other class attribute: a read of the name answers it,
+            # so a write must not reach a custom field or type of that name.
+            raise AttributeError(
+                f"'{name}' belongs to {self.__class__.__name__} itself and cannot "
+                "be set. To write something else of that name, use its own set_ "
+                "call, such as set_custom_field()."
+            )
 
-        if self._is_custom_table_name(name):
+        self._refuse_ambiguous(name, write=True)
+
+        # Once ambiguity is refused a name has at most one owner.
+        owner = self._sole_owner(name)
+        if owner is not None and owner.kind == "custom table":
             self.set_custom_table(name, value)
             return
 
@@ -923,7 +1017,7 @@ class CustomDataMixin:
         # property; the rest of the document is reachable through
         # get_document_field / set_document_field, which read and write the same
         # names as each other.
-        if not self._is_custom_field_name(name):
+        if owner is None or owner.kind != "custom field":
             hint = (
                 f" Use {self._owner_label}.set_document_field('{name}', ...) to "
                 "edit the raw document field of that name."
@@ -936,5 +1030,4 @@ class CustomDataMixin:
                 f"list the custom-field names it accepts.{hint}"
             )
 
-        parsed_value = parse_datetime_string(value)
-        self._modifications[name] = parsed_value
+        self._set_custom_field_value(owner.id, value)

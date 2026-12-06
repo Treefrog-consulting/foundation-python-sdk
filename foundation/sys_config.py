@@ -1,10 +1,9 @@
-"""Cache of Loss module SysConfig alias values, used to validate DataFrame
-columns and drive CSV column order for loss-set uploads.
-
-Each SysConfig alias entry (e.g. ``YELTColAliasYear``) stores a comma-separated
-list of acceptable column names, matching the server's behavior in
-``Loss/Foundation.Loss/Helpers.cs``. The first alias in each list is treated as
-the canonical output-header name.
+"""The columns the Loss module reads from a YELT and an ELT, as ``GET
+/api/LossFileColumns/{fileType}`` answers for each: every column with the
+setting that lists its header names, those names and the requirement the column
+meets. A file needs at least one column of each requirement; a column with no
+requirement is optional. Used to check a DataFrame and to write the CSV of a
+loss-set upload; the first name of a column heads it in the CSV.
 """
 
 from __future__ import annotations
@@ -12,103 +11,101 @@ from __future__ import annotations
 import warnings
 from collections.abc import Iterable
 
+from .csv_builder import describe_requirement, match_columns, unmet_requirements
 from .enums import LossType
 
-_KEYS_IN_ORDER: dict[LossType, list[str]] = {
-    LossType.YELT: [
-        "YELTColAliasYear",
-        "YELTColAliasEvent",
-        "YELTColAliasRegion",
-        "YELTColAliasSequence",
-        "YELTColAliasLoss",
-        "YELTColAliasPeril",
-    ],
-    LossType.ELT: [
-        "ELTColAliasListLoss",
-        "ELTColAliasListEvent",
-        "ELTColAliasListStdDevI",
-        "ELTColAliasListStdDevc",
-        "ELTColAliasListExposure",
-        "ELTColAliasListRate",
-    ],
-}
 
-
-def _parse_aliases(raw: str) -> list[str]:
-    return [p.strip() for p in raw.split(",") if p.strip()]
+def columns_path(loss_type: LossType | str) -> str:
+    """The Loss module route that answers a loss type's columns."""
+    return f"/api/LossFileColumns/{LossType(loss_type).upper()}"
 
 
 class SysConfigCache:
-    def __init__(self, raw_entries: Iterable[dict]):
-        by_key = {
-            str(e["name"]): str(e.get("value") or "")
-            for e in raw_entries
-            if e.get("name")
-        }
-        self._aliases: dict[LossType, list[list[str]]] = {
-            loss_type: [_parse_aliases(by_key.get(k, "")) for k in keys]
-            for loss_type, keys in _KEYS_IN_ORDER.items()
+    def __init__(self, file_types: Iterable[dict]):
+        by_type = {t["fileType"]: t["columns"] for t in file_types}
+        #: Each loss type's columns, or None when Foundation sent none for it.
+        self._columns: dict[LossType, list[dict] | None] = {
+            loss_type: by_type.get(loss_type.upper()) for loss_type in LossType
         }
 
-        for loss_type in _KEYS_IN_ORDER:
-            if missing := self.missing_keys(loss_type):
+        for loss_type in LossType:
+            if reason := self._not_loaded(loss_type):
                 warnings.warn(
-                    f"SysConfig missing {loss_type.upper()} alias keys: {missing}; "
-                    f"add_{loss_type}() will raise until these are configured.",
+                    f"SysConfig for {loss_type.upper()} not loaded; {reason}; "
+                    f"add_{loss_type}() will raise until it is.",
                     stacklevel=2,
                 )
 
     def is_loaded_for(self, loss_type: LossType | str) -> bool:
-        return all(bool(aliases) for aliases in self._aliases_or_empty(loss_type))
+        return self._not_loaded(loss_type) is None
 
     def yelt_columns(self) -> list[str]:
-        return [
-            aliases[0] if aliases else "" for aliases in self._aliases[LossType.YELT]
-        ]
+        return [aliases[0] for aliases in self.columns_for(LossType.YELT)]
 
     def elt_columns(self) -> list[str]:
-        return [
-            aliases[0] if aliases else "" for aliases in self._aliases[LossType.ELT]
-        ]
+        return [aliases[0] for aliases in self.columns_for(LossType.ELT)]
 
     def columns_for(self, loss_type: LossType | str) -> list[list[str]]:
-        """Return aliases per canonical slot; the first alias is the output header."""
-        return [list(aliases) for aliases in self._aliases_or_empty(loss_type)]
+        """Return the names of each column Loss reads that the instance names,
+        in CSV order; the first name is the output header."""
+        return [list(c["names"]) for c in self._columns_of(loss_type) if c["names"]]
+
+    def required_for(self, loss_type: LossType | str) -> list[list[str]]:
+        """Return the columns Loss requires, by output header: each entry lists
+        the columns of which a file needs at least one.
+
+        Raises:
+            RuntimeError: If Foundation sent no columns for the loss type, or the
+                instance names no column of a requirement.
+        """
+        if reason := self._not_loaded(loss_type):
+            raise RuntimeError(
+                f"SysConfig for {LossType(loss_type).upper()} not loaded; {reason}"
+            )
+        return [
+            [c["names"][0] for c in group if c["names"]]
+            for group in self._requirements(loss_type)
+        ]
 
     def missing_keys(self, loss_type: LossType | str) -> list[str]:
-        keys = _KEYS_IN_ORDER[LossType(loss_type)]
-        values = self._aliases_or_empty(loss_type)
-        return [k for k, v in zip(keys, values, strict=True) if not v]
+        """Return the settings of required columns the instance names none of."""
+        named = {c["setting"] for c in self._columns_of(loss_type) if c["names"]}
+        settings = [[c["setting"] for c in g] for g in self._requirements(loss_type)]
+        return [s for group in unmet_requirements(settings, named) for s in group]
 
     def missing_columns(
         self, loss_type: LossType | str, user_columns: Iterable[str]
     ) -> list[str]:
-        expected = self._aliases_or_empty(loss_type)
-        user_fold = {c.casefold() for c in user_columns}
+        """Return the required columns ``user_columns`` lacks; a group of which
+        one is needed reads ``"one of StdDevI or StdDevC"``."""
+        matched, _ = match_columns(user_columns, self.columns_for(loss_type))
         return [
-            aliases[0]
-            for aliases in expected
-            if aliases and not any(a.casefold() in user_fold for a in aliases)
+            describe_requirement(group)
+            for group in unmet_requirements(self.required_for(loss_type), matched)
         ]
 
     def duplicate_columns(
         self, loss_type: LossType | str, user_columns: Iterable[str]
     ) -> list[str]:
-        """Return canonical-column names for which the user's DataFrame has two
-        columns matching (case-insensitive) the same alias slot."""
-        expected = self._aliases_or_empty(loss_type)
-        out: list[str] = []
-        for aliases in expected:
-            if not aliases:
-                continue
-            matches = [
-                c
-                for c in user_columns
-                if any(c.casefold() == a.casefold() for a in aliases)
-            ]
-            if len(matches) > 1:
-                out.append(f"{aliases[0]} (matched: {matches})")
-        return out
+        """Return a line for each column that two of ``user_columns`` match,
+        ignoring case, and for each of ``user_columns`` two columns match."""
+        return match_columns(user_columns, self.columns_for(loss_type))[1]
 
-    def _aliases_or_empty(self, loss_type: LossType | str) -> list[list[str]]:
-        return self._aliases[LossType(loss_type)]
+    def _columns_of(self, loss_type: LossType | str) -> list[dict]:
+        return self._columns[LossType(loss_type)] or []
+
+    def _requirements(self, loss_type: LossType | str) -> list[list[dict]]:
+        """The columns of each requirement, in the order the columns come."""
+        groups: dict[str, list[dict]] = {}
+        for column in self._columns_of(loss_type):
+            if requirement := column["requirement"]:
+                groups.setdefault(requirement, []).append(column)
+        return list(groups.values())
+
+    def _not_loaded(self, loss_type: LossType | str) -> str | None:
+        """Why the loss type cannot be uploaded, or None when it can."""
+        if self._columns[LossType(loss_type)] is None:
+            return f"Foundation sent no columns for it from {columns_path(loss_type)}"
+        if missing := self.missing_keys(loss_type):
+            return f"missing keys: {missing}"
+        return None

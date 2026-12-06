@@ -5,11 +5,16 @@ They provide a convenient way to run loss analysis without manually specifying a
 """
 
 from datetime import datetime
+from enum import Enum
 from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
     from ..ref_data import ReferenceDataCache
     from .run_configuration import RunConfiguration
+
+
+class _SplitViewDefault(Enum):
+    USE_REFERENCE = "use-reference"
 
 
 class ReferenceRun:
@@ -28,6 +33,7 @@ class ReferenceRun:
         perspective_id: Perspective identifier.
         sim_years: Number of simulation years.
         event_set_id: Event set identifier.
+        event_split_view_id: Optional event split view stored on this reference run.
         model_view_id: Model view identifier.
         preference_group: Preference group for organizing reference runs.
         preference_order: Order within preference group (lower values have priority).
@@ -60,6 +66,8 @@ class ReferenceRun:
         preference_order: int,
         active_flag: bool,
         ref_cache: Optional["ReferenceDataCache"] = None,
+        *,
+        event_split_view_id: int | None = None,
     ):
         """Initialize a reference run.
 
@@ -77,6 +85,7 @@ class ReferenceRun:
             preference_order: Order within preference group.
             active_flag: Whether this reference run is active.
             ref_cache: Reference data cache for resolving model IDs.
+            event_split_view_id: Optional split view stored on the reference run.
         """
         self.id = id
         self.name = name
@@ -86,6 +95,7 @@ class ReferenceRun:
         self.perspective_id = perspective_id
         self.sim_years = sim_years
         self.event_set_id = event_set_id
+        self.event_split_view_id = event_split_view_id
         self.model_view_id = model_view_id
         self.preference_group = preference_group
         self.preference_order = preference_order
@@ -114,6 +124,7 @@ class ReferenceRun:
             perspective_id=data.get("perspectiveId"),
             sim_years=data.get("simYears"),
             event_set_id=data.get("eventSetId"),
+            event_split_view_id=data.get("eventSplitViewId"),
             model_view_id=data.get("modelViewId"),
             preference_group=data.get("preferenceGroup"),
             preference_order=data.get("preferenceOrder"),
@@ -127,7 +138,9 @@ class ReferenceRun:
         participant_id: int | None = None,
         model_ids: list[int] | None = None,
         analysis_type: int = 1,
-        event_split_view_id: int | None = None,
+        event_split_view_id: int
+        | _SplitViewDefault
+        | None = _SplitViewDefault.USE_REFERENCE,
         apply_loss_splits_flag: bool | None = None,
         claims_as_of_date: datetime | None = None,
         claim_amount: str | None = None,
@@ -151,7 +164,7 @@ class ReferenceRun:
             model_ids: List of model IDs to include. If not provided, will be
                 automatically resolved from model_view_id.
             analysis_type: Analysis type (1=Stochastic, 2=Blended, 3=Claims only).
-            event_split_view_id: Optional event split view identifier.
+            event_split_view_id: Omit to use the reference setting; pass None to clear it.
             apply_loss_splits_flag: Optional flag for whether to apply loss splits.
             claims_as_of_date: Optional claims cut-off: claims after this date are
                 left out (Blended and Claims only analyses).
@@ -192,7 +205,11 @@ class ReferenceRun:
             participant_id=participant_id,
             model_ids=resolved_model_ids,
             analysis_type=analysis_type,
-            event_split_view_id=event_split_view_id,
+            event_split_view_id=(
+                self.event_split_view_id
+                if isinstance(event_split_view_id, _SplitViewDefault)
+                else event_split_view_id
+            ),
             apply_loss_splits_flag=apply_loss_splits_flag,
             claims_as_of_date=claims_as_of_date,
             claim_amount=claim_amount,

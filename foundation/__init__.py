@@ -6,6 +6,7 @@ A Python SDK for interacting with the Foundation Platform API.
 from ._api_key import resolve_api_key
 from .enums import LossFileType, LossType
 from .exceptions import (
+    AmbiguousNameError,
     AuthenticationError,
     ConflictError,
     ExportError,
@@ -54,8 +55,9 @@ from .models import (
     Ylt,
 )
 
-__version__ = "0.17.0"
+__version__ = "0.18.0"
 __all__ = [
+    "AmbiguousNameError",
     "AuthenticationError",
     "ConflictError",
     "ExportError",

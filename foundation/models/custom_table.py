@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from datetime import date, datetime
 from typing import TYPE_CHECKING, Any
 
+from ..exceptions import AmbiguousNameError
 from ..utils import require
 
 if TYPE_CHECKING:
@@ -16,6 +17,30 @@ if TYPE_CHECKING:
     from ..ref_data import ReferenceDataCache
     from .layer import Layer
     from .program import Program
+
+
+def refuse_shared_column_names(
+    ref_cache: ReferenceDataCache, table_id: int | None, table_name: str
+) -> None:
+    """Refuse a table two of whose columns have the same name.
+
+    A row holds one value per column name, so one of the two columns' values
+    would be lost on a read and land in the wrong column on a write.
+
+    Raises:
+        AmbiguousNameError: If two columns share a name
+    """
+    ids_by_name: dict[str, list[Any]] = {}
+    for column in ref_cache.get_custom_table_columns(table_id):
+        ids_by_name.setdefault(column.get("name"), []).append(column.get("id"))
+    for name, ids in ids_by_name.items():
+        if len(ids) > 1:
+            raise AmbiguousNameError(
+                f'The custom table "{table_name}" has {len(ids)} columns named '
+                f'"{name}" (IDs {", ".join(str(i) for i in ids)}), and a row holds '
+                "one value per column name. Rename one of them in Foundation to "
+                "read or write the table."
+            )
 
 
 def _align_frame(frame: pd.DataFrame, column_names: Sequence[str]) -> pd.DataFrame:
@@ -148,7 +173,11 @@ class CustomTable:
 
         On a program or layer read at a past version there is nothing to edit
         into, so each call returns a fresh copy instead.
+
+        Raises:
+            AmbiguousNameError: If two of the table's columns share a name
         """
+        refuse_shared_column_names(self._ref_cache, self._table_id, self._original_name)
         if self._frame is None:
             self._frame = _rows_to_pandas(self._rows, self._column_names)
         if self._owner.is_versioned:
@@ -169,7 +198,9 @@ class CustomTable:
 
         Raises:
             ImportError: If polars is not installed.
+            AmbiguousNameError: If two of the table's columns share a name
         """
+        refuse_shared_column_names(self._ref_cache, self._table_id, self._original_name)
         rows = (
             _frame_to_rows(self._frame)
             if self._frame is not None
@@ -183,8 +214,12 @@ class CustomTable:
 
         Args:
             value: DataFrame or list of dictionaries containing the new rows.
+
+        Raises:
+            AmbiguousNameError: If two of the table's columns share a name
         """
         self._owner._require_writable(f"replace custom table '{self._original_name}'")
+        refuse_shared_column_names(self._ref_cache, self._table_id, self._original_name)
         pd = require("pandas", "set_data")
         if isinstance(value, pd.DataFrame):
             frame = value.copy(deep=False)
@@ -208,7 +243,12 @@ class CustomTable:
         self._frame = None
 
     def to_records(self) -> list[dict[str, Any]]:
-        """Return table data as a list of dictionaries."""
+        """Return table data as a list of dictionaries.
+
+        Raises:
+            AmbiguousNameError: If two of the table's columns share a name
+        """
+        refuse_shared_column_names(self._ref_cache, self._table_id, self._original_name)
         if self._frame is not None:
             self._rows = _frame_to_rows(self._frame)
         return copy.deepcopy(self._rows)
